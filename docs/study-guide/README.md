@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](arrow-rs-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](arrow-rs-study-guide-zh-CN.epub)
+
 # Apache Arrow-rs 源码深潜指南：列式内存标准、向量化内核与 Parquet 引擎
 
 > 基于 `apache/arrow-rs` 主干源码（版本 `60.2.0`，commit `9cecf89`，Rust Edition 2024 / MSRV 1.88）编写。
