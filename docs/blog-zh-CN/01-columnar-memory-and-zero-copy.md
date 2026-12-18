@@ -20,9 +20,9 @@
 把主内存想象成一排等宽的储物柜，每个柜子正好 **64 字节**（一个 CPU Cache Line）。CPU 每次从内存取数，必须按柜子编号整格打开。
 
 - 如果一个 8 字节的 `i64` 存放在地址 `64`（恰好是 8 和 64 的倍数），它完整落在第 1 号柜子里，CPU 开一次柜门就拿到手；
-- 如果这个 `i64` 不巧存放在地址 `60..68`，它就横跨了 0 号和 1 号两个柜子——CPU 被迫开两次柜门、拉取 128 字节再把两半拼起来（称为 **Cache Line Split 惩罚**）。在严格要求对齐的 SIMD 指令（如 x86 `movaps` 会触发 `#GP`/`SIGSEGV`）或老式 RISC 架构（如 SPARC 触发 `SIGBUS`）上，未对齐访问甚至会直接让进程崩溃。
+- 如果这个 `i64` 不巧存放在地址 `60..68`，它就横跨了 0 号和 1 号两个柜子——CPU 被迫开两次柜门、拉取 128 字节再把两半拼起来（称为 **Cache Line Split 惩罚**）。在严格要求对齐的 SIMD 指令（如 x86 `movaps` 会触发 `#GP` 保护异常 / `SIGSEGV` 段错误）或老式 RISC（精简指令集）架构（如 SPARC 触发 `SIGBUS` 总线错误信号）上，未对齐访问甚至会直接让进程崩溃。
 
-更进一步，在多核并发 **写入** 场景下（如多个线程并行构建各自的 `MutableBuffer`），如果两个线程高频写入的数据恰好挤在同一个缓存行里，就会触发缓存一致性协议（MESI）反复失效，称为 **伪共享（False Sharing）**（注意：冻结后的只读不可变 `Buffer` 不存在伪共享问题）。因此，把每块数据缓冲区的起始地址和容量按缓存行边界对齐，是高性能内存格式的头等铁律。
+更进一步，在多核并发 **写入** 场景下（如多个线程并行构建各自的 `MutableBuffer`），如果两个线程高频写入的数据恰好挤在同一个缓存行里，就会触发多核缓存一致性协议（MESI，用 Modified/Exclusive/Shared/Invalid 四态同步各核缓存）反复失效，称为 **伪共享（False Sharing）**（注意：冻结后的只读不可变 `Buffer` 不存在伪共享问题）。因此，把每块数据缓冲区的起始地址和容量按缓存行边界对齐，是高性能内存格式的头等铁律。
 
 ### 1.2 位图（Bitmap）：用 1 个比特表达真假
 
@@ -61,7 +61,7 @@
 ```
 
 这种布局在分析场景下存在三大硬伤：
-1. **指针追踪（Pointer Chasing）**：每读一个字符串，CPU 都要先读主数组里的指针，再跳去堆内存某个随机角落。硬件预取器完全失效，每次跳转大概率触发 L3 Cache Miss（浪费 ~80 纳秒）。
+1. **指针追踪（Pointer Chasing）**：每读一个字符串，CPU 都要先读主数组里的指针，再跳去堆内存某个随机角落。硬件预取器完全失效，每次跳转大概率触发 L3 Cache Miss（末级缓存未命中，被迫回退读主存，浪费 ~80 纳秒）。
 2. **分配器与 GC 风暴**：100 万个字符串意味着 100 万次独立 `malloc`/`free`；在 Java/Python 里，垃圾回收器标记这 100 万个对象引用能把停顿时间拉到秒级。
 3. **跨进程彻底失效**：主数组里装的全是当前进程的虚拟内存绝对地址，发给另一个进程全是野指针，只能被迫逐个序列化。
 
@@ -73,8 +73,8 @@
 
 ### 3.1 架构感知的内存对齐：`ALIGNMENT` 与 64 字节容量取整
 
-Apache Arrow 规范强制要求 IPC 缓冲区满足 **8 字节** 对齐，并 **强烈推荐按 64 字节边界对齐与填充**（默认采用小端字节序 Little-Endian，`arrow-rs` 同样面向小端序主机运行）。而 `arrow-buffer` 在 `alloc/alignment.rs` 中针对 **由 `MutableBuffer` 自行分配的内存**，借鉴 Intel TBB 的缓存感知策略，按目标 CPU 架构静态选择起始对齐常量 `ALIGNMENT`：
-- 在 `aarch64`（AWS Graviton / Apple Silicon）、`x86`、`riscv64`、`wasm32` 上：`ALIGNMENT = 64` 字节（`1 << 6`）；
+Apache Arrow 规范强制要求 IPC 缓冲区满足 **8 字节** 对齐，并 **强烈推荐按 64 字节边界对齐与填充**（默认采用小端字节序 Little-Endian，即低位字节存于低地址，`arrow-rs` 同样面向小端序主机运行）。而 `arrow-buffer` 在 `alloc/alignment.rs` 中针对 **由 `MutableBuffer` 自行分配的内存**，借鉴 Intel TBB（Threading Building Blocks 并行库）的缓存感知策略，按目标 CPU 架构静态选择起始对齐常量 `ALIGNMENT`：
+- 在 `aarch64`（64 位 ARM，如 AWS Graviton / Apple Silicon）、`x86`、`riscv64`、`wasm32`（32 位 WebAssembly）上：`ALIGNMENT = 64` 字节（`1 << 6`）；
 - 在 **`x86_64`** 上：`ALIGNMENT = 128` 字节（`1 << 7`）；
 - 少数其他架构（如 32 位 `arm`/`mips` 为 32 字节，`s390x` 为 256 字节）另有对应值。
 
@@ -111,10 +111,10 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 **细节一：为什么 `Buffer` 存裸指针 `ptr: *const u8`，而不是字节偏移 `offset: usize`？**
 从逻辑上看，存 `offset` 似乎更“安全”、更符合 Rust 习惯，每次访问只需 `self.data.as_ptr().add(self.offset)`。但 `arrow-rs` 的作者在注释中直言不讳：如果在切片访问热路径里每次都要做 `base_ptr + offset` 加法，**LLVM 编译器往往无法证明地址的单调连续性，进而放弃自动向量化（Auto-Vectorization）！**
-改为在切片那一刻一次性算好 `ptr = self.ptr.add(offset)` 存下来之后，热循环里拿到的就是纯粹的裸指针切片 `&[u8]`，LLVM 可以毫无障碍地生成 AVX2/NEON 指令。
+改为在切片那一刻一次性算好 `ptr = self.ptr.add(offset)` 存下来之后，热循环里拿到的就是纯粹的裸指针切片 `&[u8]`，LLVM 可以毫无障碍地生成 AVX2 或 ARM NEON（ARM 架构的 128 位 SIMD 向量指令集）指令。
 
 **细节二：`Deallocation::Custom(Arc<dyn Allocation>, usize)` 如何接管万物？**
-`Allocation` 是一个自动覆盖所有 `Send + Sync + RefUnwindSafe` 类型的标记 trait（blanket impl）。这意味着任何实现了 `Drop` 的外部资源管理器——无论是封装 `memmap2::Mmap` 的文件映射句柄、网络层收到的 `bytes::Bytes`、还是跨语言传来的 `FFI_ArrowArray`——都可以直接塞进 `Arc<dyn Allocation>`，通过 `unsafe fn Buffer::from_custom_allocation(ptr, len, owner)` 零拷贝包装成原生 `Buffer`（调用方需保证指针在 `owner` 存活期间有效且内容不可变）。
+`Allocation` 是一个自动覆盖所有 `Send + Sync + RefUnwindSafe`（Rust 的并发安全与异常展开安全标记，分别表示可跨线程转移、可跨线程共享引用、可在 panic 展开时安全借用）类型的标记 trait（blanket impl，泛化自动实现）。这意味着任何实现了 `Drop` 的外部资源管理器——无论是封装 `memmap2::Mmap` 的文件映射句柄、网络层收到的 `bytes::Bytes`、还是跨语言传来的 `FFI_ArrowArray`——都可以直接塞进 `Arc<dyn Allocation>`，通过 `unsafe fn Buffer::from_custom_allocation(ptr, len, owner)` 零拷贝包装成原生 `Buffer`（调用方需保证指针在 `owner` 存活期间有效且内容不可变）。
 
 一旦完成包装，这个 `Buffer` 就可以被任意切片、跨线程发送、参与向量化计算；直到最后一个切片在某个线程被销毁、`Arc<Bytes>` 计数归零、`Bytes::drop` 释放 `Arc<dyn Allocation>`，外部语言的释放回调才会被精准触发。
 
@@ -124,7 +124,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 裸字节 `Buffer` 在上层算子中容易用错，因此 `arrow-buffer` 在它之上包了三层“零运行时开销”的强类型安全外壳（全部只有 `Buffer` 加少量元数据，无额外堆分配）：
 
-- **`ScalarBuffer<T: ArrowNativeType>`**：在构造时一次性验证底层 `Buffer` 的起始地址满足 `T` 的对齐要求且字节长度是 `size_of::<T>()` 的整数倍。此后可以零成本 `Deref` 为 `&[T]` 切片。
+- **`ScalarBuffer<T: ArrowNativeType>`**：在构造时一次性验证底层 `Buffer` 的起始地址满足 `T` 的对齐要求且字节长度是 `size_of::<T>()` 的整数倍。此后可以零成本 `Deref`（Rust 自动解引用）为 `&[T]` 切片。
 - **`OffsetBuffer<O: ArrowNativeTypeOffset>`**：专用于变长字符串和列表，在构造时一次性验证长度至少为 1、首元素非负且严格单调非递减（`offsets[i] <= offsets[i+1]`），彻底消灭热路径上的越界和负长度检查。
 - **`NullBuffer`**：内部包含一个位级对齐的 `BooleanBuffer`（自带位偏移 `bit_offset` 与逻辑长度 `len`）和一个预先缓存的 `null_count: usize`。构造时借助 CPU 的 `popcnt` 指令一次性算出 `1` 比特总数，使 `null_count()` 恒为 O(1)。更重要的是，`NullBuffer::union(lhs, rhs)` 用极简的三路分支完成空值合并：两边都有空值时直接对底层位图执行按位与（`&`），只有一边有空值时直接 O(1) 克隆，两边都无空值时直接返回 `None` 零分配！
 
@@ -157,7 +157,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 ## 5. 核心数组内存布局全解剖
 
-下面我们逐一拆解分析引擎中最常用的六种 Arrow 数组在物理内存里的真实字节排布（此外规范还包含 `FixedSizeBinary`、`FixedSizeList`、`Map`、`Union`、`RunEndEncoded`、`ListView` 以及 `Decimal32`/`Decimal64` 等专用布局，均遵循同样的平坦缓冲与偏移思想）。
+下面我们逐一拆解分析引擎中最常用的六种 Arrow 数组在物理内存里的真实字节排布（此外规范还包含 `FixedSizeBinary`、`FixedSizeList`、`Map`、`Union`、`RunEndEncoded`（游程结束位置编码，将连续重复值存为“值 + 结束下标”）、`ListView` 以及 `Decimal32`/`Decimal64` 等专用布局，均遵循同样的平坦缓冲与偏移思想）。
 
 ### 5.1 定长数值数组与布尔数组：`PrimitiveArray<T>` 与 `BooleanArray`
 
@@ -166,7 +166,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 假设一列 `Int32` 数据为 `[10, NULL, 30, 40]`，它在内存里仅由两块平坦缓冲区构成：
 
 ```text
-NullBuffer (空值位图，小端位序 LSB-first，1=有效, 0=NULL):
+NullBuffer (空值位图，最低有效位优先 LSB-first，1=有效, 0=NULL):
   bit:    0   1   2   3   4   5   6   7
   val:  [ 1 | 0 | 1 | 1 | 0 | 0 | 0 | 0 ]   --> 1 字节 (0x0D)
 
@@ -234,7 +234,7 @@ value_data Buffer (所有 UTF-8 字节首尾紧挨，共 7 字节):
 
 在 `arrow-array` 中，`GenericByteViewArray` 直接持有 `views: ScalarBuffer<u128>` 和 `buffers: Arc<[Buffer]>`。对照上面两个布局图，我们可以立刻推演出它带来的 **四重降维打击**：
 
-1. **短字符串零跳转**：在许多业务场景的经验分布中，大量字符串（国家码、状态码、SKU、短用户名、货币符号）都在 12 字节以内。读取和比较完全在连续的 `views` 数组内完成，一个缓存行（64 字节）正好装 4 个完整字符串，彻底消灭二次访存！
+1. **短字符串零跳转**：在许多业务场景的经验分布中，大量字符串（国家码、状态码、SKU 商品编号、短用户名、货币符号）都在 12 字节以内。读取和比较完全在连续的 `views` 数组内完成，一个缓存行（64 字节）正好装 4 个完整字符串，彻底消灭二次访存！
 2. **长字符串 4 字节前缀快速拒绝**：
    - **等值比较（`=` / `!=`）**：直接把小端 `u128` 的低 8 字节（`length` + 前 4 字节 `prefix`）装入寄存器一条指令比对，常见数据集中绝大多数不等比较在此瞬间被拒绝，根本不碰外部 `buffers`；
    - **大小排序（`<` / `>`）**：将内联的 4 字节 `prefix` 按大端字节序比较字典序，前缀不同时同样直接分出胜负，无需跳转外部缓冲（注意：若全列都是相同前缀如 `"https://..."`，则前缀剪枝退化，仍需访问外部缓冲）。
@@ -264,7 +264,7 @@ values (StringArray 字典): [ "US", "EU", "AP" ]         -> 仅几十字节
 
 Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意深度的嵌套结构：
 
-- **`StructArray`（结构体列）**：采用经典的 **SoA（Structure of Arrays）** 布局。把结构体每个字段拆成独立的等长子数组存放在 `fields: Vec<ArrayRef>` 中，外加一个结构体级别的 `nulls: Option<NullBuffer>`。这样查询 `user.age` 时，只扫描 `age` 那一个子数组，完全不碰同结构体的 `user.bio` 长文本。
+- **`StructArray`（结构体列）**：采用经典的 **SoA（Structure of Arrays，数组结构体布局，将同一对象的各字段分别存放在独立连续数组中）**。把结构体每个字段拆成独立的等长子数组存放在 `fields: Vec<ArrayRef>` 中，外加一个结构体级别的 `nulls: Option<NullBuffer>`。这样查询 `user.age` 时，只扫描 `age` 那一个子数组，完全不碰同结构体的 `user.bio` 长文本。
 - **`GenericListArray<OffsetSize>`（变长列表列）**：结构与 `GenericByteArray` 如出一辙，只是把底层的纯字节流 `value_data: Buffer` 换成了任意类型的子数组 `values: ArrayRef`，配合 `value_offsets: OffsetBuffer<OffsetSize>`，就能表达 `List<Int64>` 乃至 `List<Struct<List<Utf8>>>` 任意层级的嵌套。
 - **`RecordBatch`（记录批次）**：把多列等长的 `columns: Vec<Arc<dyn Array>>`、描述表结构的 `schema: SchemaRef`，以及单独记录的 `row_count: usize`（用于正确表达 `SELECT COUNT(*)` 这种“0 列但有 N 行”的边界情况）组合在一起，就构成了整个 Arrow 生态的标准数据流转单元。
 
@@ -306,7 +306,7 @@ Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意�
 
 这套对齐缓冲与强类型数组体系带来了立竿见影的工程收益：
 - **极低的内存管理税**：100 万行数据只对应屈指可数的几块连续大内存，分配器几乎零碎片，彻底告别 GC 停顿。
-- **天然适配多线程与异步流水线**：不可变 `Buffer` + `Arc<Bytes>` 让任何切片都可以零拷贝 `Send` 给其他线程或 Tokio 任务并发处理。
+- **天然适配多线程与异步流水线**：不可变 `Buffer` + `Arc<Bytes>` 让任何切片都可以零拷贝 `Send` 给其他线程或 Tokio（Rust 主流异步运行时）任务并发处理。
 
 同时必须清醒认识它的 **适用边界与隐性陷阱**：
 - **切忌逐行动态追加**：因为数据必须紧凑连续，无法向已冻结的 Arrow 数组中间插入元素。构建阶段必须先使用 `arrow-array::builder` 中的可变构建器（如 `PrimitiveBuilder`、`StringViewBuilder`）在 `MutableBuffer` 里攒够一整批，再调用 `finish()` 零拷贝冻结为不可变数组。

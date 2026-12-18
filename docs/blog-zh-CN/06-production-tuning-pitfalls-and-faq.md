@@ -2,7 +2,7 @@
 
 读完前五章，你已经彻底掌握了 `arrow-rs` 从 64/128 字节内存对齐、SIMD 无分支计算到 Parquet 延迟物化与零拷贝传输的全部内部原理。但在真正的生产环境里，**“懂原理”和“不踩坑”之间往往还隔着几场深夜 OOM 告警和性能回退排查**。
 
-为什么默认参数写出来的 Parquet 文件体积膨胀了 4 倍？为什么过滤掉 99.9% 的数据后进程 RSS 内存纹丝不动？为什么循环里不断拼接 `RecordBatch` 会让 CPU 耗时呈平方级爆炸？一个 `RecordBatch` 到底应该设 1024 行、8192 行还是 65536 行？
+为什么默认参数写出来的 Parquet 文件体积膨胀了 4 倍？为什么过滤掉 99.9% 的数据后进程 RSS（Resident Set Size，实际常驻物理内存）纹丝不动？为什么循环里不断拼接 `RecordBatch` 会让 CPU 耗时呈平方级爆炸？一个 `RecordBatch` 到底应该设 1024 行、8192 行还是 65536 行？
 
 这一章是一份完全面向实战的生产调优与排障手册：我们先给出可落地的 **内存与批次容量估算公式**，再整理出 **核心配置调优矩阵**（所有默认值均逐一核对自 `arrow-rs 60.2.0` 源码），随后深入剖析 **六大高频生产故障与性能反模式**，最后以 **十道架构与面试级深度 FAQ** 收官，帮助你把底层原理彻底转化为一线工程决策力。
 
@@ -49,7 +49,7 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 
 ### 1.3 字符串编码选型内存对比公式
 
-假设一列有 `N` 行字符串，平均长度 `L` 字节，去重基数（NDV）为 `D`：
+假设一列有 `N` 行字符串，平均长度 `L` 字节，去重基数（NDV，Number of Distinct Values，即不同取值个数）为 `D`：
 
 | 表示方式 | 内存占用近似公式 | 典型适用临界点 |
 | :--- | :--- | :--- |
@@ -76,7 +76,7 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 | **`WriterProperties::write_batch_size`** | `1024` 行 | 仅按写批次检查页大小上限，超大单批可能短暂超出页限制 | 通常保持 `1024`；极宽大文本表可调小以精确控页 |
 | **`WriterProperties::dictionary_enabled`** | `true`（页上限 1 MiB） | UUID / 随机 JSON 列浪费哈希表 CPU 后仍回退 `PLAIN` | 对已知高基数唯一列显式关闭：`set_column_dictionary_enabled(col, false)` |
 | **`WriterProperties::statistics_enabled`** | `EnabledStatistics::Page`（统计与列索引截断均默认 `Some(64)` B） | 极宽非过滤大文本列写统计增加 Footer 体积 | 保持 `Page` 生成 Page Index；极宽非过滤列可关统计或 `set_offset_index_disabled` |
-| **`WriterProperties::bloom_filter`** | 关闭（开启时 FPP=0.05, NDV=1,048,576） | 高基数点查（`WHERE trace_id = ?`）无法靠 Min/Max 裁剪 | **仅对高频等值点查的高基数列按列开启**，FPP 设 `0.01～0.05` 并按实际基数设 NDV |
+| **`WriterProperties::bloom_filter`** | 关闭（开启时 FPP 误判率=0.05, NDV=1,048,576） | 高基数点查（`WHERE trace_id = ?`）无法靠 Min/Max 裁剪 | **仅对高频等值点查的高基数列按列开启**，FPP 设 `0.01～0.05` 并按实际基数设 NDV |
 | **`ParquetRecordBatchReaderBuilder::batch_size`** | **`1024` 行** | 窄表 OLAP 扫描批次偏小，调度与解码摊销不足 | 窄表调至 **`4096～8192`**；超宽大文本表保持 `1024～2048`；并行读取需按文件或行组拆分并发流 |
 | **`ArrowReaderOptions::page_index_policy`** | 默认不加载 Page Index | 写了 Page Index 却没在读端加载，白白失去页级裁剪能力 | 设 **`.with_page_index_policy(PageIndexPolicy::Optional)`**（配合引擎生成 `RowSelection`）；S3 场景同时缓存 Footer 元数据 |
 | **`IpcWriteOptions::alignment`** | `64` 字节 | 改为 `8` 虽省小批次填充，但会让 `Decimal128`/`i128`（Rust 16B 对齐）失配触发拷贝或报错 | 本地 `mmap`/共享内存保持 `64`；仅在无 16B 类型且极小批次时考虑 `8` |
@@ -92,13 +92,13 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 
 - **`array.get_buffer_memory_size()`** 与 **`array.get_array_memory_size()`**：**两者都会按底层物理 `Buffer` 的完整容量统计（因此对于共享同一块 `Arc<Bytes>` 的多个切片，两者都会重复计入整块底层缓冲！）**，唯一区别在于 `get_array_memory_size()` 额外加上了 Rust 结构体与元数据容器本身的内存开销。诊断内存滞留的正确姿势，是对比 **逻辑有效数据量**（例如 `batch.num_rows() × 每行平均字节`）与 **`get_buffer_memory_size()`** 的比值——一旦比值悬殊，一眼就能抓出“小切片拽着大内存”的元凶！
 
-另外，在 `arrow-rs` 根目录 `Cargo.toml` 中已内置了专门的 `[profile.profiling]`（继承 `release` 优化同时保留 `debug = true` 和完整符号表），配合 `perf` / `flamegraph` 或 `jemalloc` 的 `prof` 堆剖析，可以精准定位到具体算子与分配栈。
+另外，在 `arrow-rs` 根目录 `Cargo.toml` 中已内置了专门的 `[profile.profiling]`（继承 `release` 优化同时保留 `debug = true` 和完整符号表），配合 Linux 性能采样工具 `perf` / `flamegraph` 或 `jemalloc` 的 `prof` 堆剖析，可以精准定位到具体算子与分配栈。
 
 下面逐一拆解生产中最常见的 **六大性能坑与内存故障**。
 
 ### 坑一：“小切片拽着 100 MB 尸体”——零拷贝切片与 `StringView` 内存滞留
 
-- **故障现象**：流式引擎从 Parquet 读入 8192 行/批的数据，过滤掉 99.5% 的行，只把命中的几十行缓存在内存聚合窗口或 LRU Cache 中。按理说 10 万行结果只占 5 MB，但进程 RSS 内存一路狂飙到 **8 GB 直到 OOM**！
+- **故障现象**：流式引擎从 Parquet 读入 8192 行/批的数据，过滤掉 99.5% 的行，只把命中的几十行缓存在内存聚合窗口或 LRU Cache（最近最少使用淘汰缓存）中。按理说 10 万行结果只占 5 MB，但进程 RSS 内存一路狂飙到 **8 GB 直到 OOM**！
 - **根因剖析**：
   1. `RecordBatch::slice()` 和 `StringViewArray` 的 `filter` / `take` 都是 **零拷贝** 的——新数组通过 `Arc<Bytes>` 或 `Arc<[Buffer]>` 依然死死抓住原始 100 MB 大缓冲不放！
   2. 只要这 100 MB 里还有 **哪怕 1 个 20 字节的长字符串** 存活，整块 100 MB 物理内存就无法释放。
@@ -135,13 +135,13 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 ### 坑五：无脑对所有列开 Parquet Bloom Filter
 
 - **故障现象**：听说 Bloom Filter 能加速等值查询，于是给 100 列的宽表全局开启了 `set_bloom_filter_enabled(true)`，结果写入速度骤降、文件体积暴涨 30% 到 50%！
-- **根因剖析**：默认配置下每个 RowGroup 的每列 Bloom Filter 按 `DEFAULT_BLOOM_FILTER_NDV = 1,048,576`、`DEFAULT_BLOOM_FILTER_FPP = 0.05` 计算分块布隆过滤器（SBBF）容量（约需 7.2 Mbit，向上取整到 2 的幂次即 **8 Mbit = 1 MiB**），单列单个 RowGroup 就占用 **1 MiB** 额外空间！100 列全开就是每个 RowGroup 凭空多出 100 MiB 垃圾开销。更何况对于低基数列（本身已有字典页）或范围查询列（如 `amount > 100`），Bloom Filter 根本帮不上忙（Bloom Filter **仅支持等值 `=` / `IN` 判定**）。
+- **根因剖析**：默认配置下每个 RowGroup 的每列 Bloom Filter 按 `DEFAULT_BLOOM_FILTER_NDV = 1,048,576`、`DEFAULT_BLOOM_FILTER_FPP = 0.05` 计算分块布隆过滤器（SBBF，Split Block Bloom Filter，按 CPU 缓存行分块对齐的 Parquet 专用布隆过滤器）容量（约需 7.2 Mbit，向上取整到 2 的幂次即 **8 Mbit = 1 MiB**），单列单个 RowGroup 就占用 **1 MiB** 额外空间！100 列全开就是每个 RowGroup 凭空多出 100 MiB 垃圾开销。更何况对于低基数列（本身已有字典页）或范围查询列（如 `amount > 100`），Bloom Filter 根本帮不上忙（Bloom Filter **仅支持等值 `=` / `IN` 判定**）。
 - **正确做法**：仅针对 **高基数 + 高频等值点查** 的特定列（如 `trace_id`、`order_id`、`user_uuid`）使用 `set_column_bloom_filter_enabled(col_path, true)`，并根据实际行组基数合理设置 `set_column_bloom_filter_ndv`。
 
 ### 坑六：Arrow Flight / Tonic 忘记流控背压导致服务端 OOM
 
-- **故障现象**：服务端通过 `DoGet` 向上游客户端高速推送 1 亿行 Parquet 查询结果，客户端网络较慢或正在写本地盘，几分钟后 **服务端内存爆掉被 OOM Killer 杀掉**！
-- **根因剖析**：直接将异步 Parquet `Stream` 传入 `FlightDataEncoderBuilder` 本身天然具备 HTTP/2 拉取背压；OOM 通常发生在工程师为了“并行预取”而 `tokio::spawn` 了一个后台生产任务，却错误使用了 **无界通道（`mpsc::unbounded_channel`）**——解码速度（GB/s）远超慢客户端的 TCP 消费速度（几十 MB/s），成千上万个 `RecordBatch` 瞬间在通道里堆满内存。
+- **故障现象**：服务端通过 `DoGet` 向上游客户端高速推送 1 亿行 Parquet 查询结果，客户端网络较慢或正在写本地盘，几分钟后 **服务端内存爆掉被 Linux 内核 OOM Killer（内存耗尽强制终止机制）杀掉**！
+- **根因剖析**：直接将异步 Parquet `Stream` 传入 `FlightDataEncoderBuilder` 本身天然具备 HTTP/2 拉取背压；OOM 通常发生在工程师为了“并行预取”而 `tokio::spawn` 了一个后台生产任务，却错误使用了 **无界通道（`mpsc::unbounded_channel`，其中 mpsc 即多生产者单消费者通道）**——解码速度（GB/s）远超慢客户端的 TCP 消费速度（几十 MB/s），成千上万个 `RecordBatch` 瞬间在通道里堆满内存。
 - **正确做法**：无需额外并发时直接直连流；若确实需要 `spawn` 独立生产任务，务必使用 **有界通道（`tokio::sync::mpsc::channel(capacity)`，例如容量 4 到 16 个批次）** 串联 Parquet 读取流与 `FlightDataEncoderBuilder`！当客户端消费变慢时，HTTP/2 流控窗口收紧 → `tonic` 停止 `poll_next` → 有界通道写满挂起 → 上游 Parquet 解码与 S3 预取自动暂停，服务端内存稳如磐石。
 
 ---

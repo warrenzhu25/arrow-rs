@@ -4,7 +4,7 @@
 
 1. **同进程跨语言边界（FFI）**：**Arrow C Data Interface**——只需传递两个几十字节的纯 C 结构体指针，让 Rust、Java（JVM）、Python（PyArrow）、C++（DuckDB / Velox）在同一进程内 **100% 绝对零拷贝** 共享同一块列式内存。这正是 Apache Spark 原生加速引擎 **Comet** 和 **Auron** 跨越 JNI 边界的秘密武器。
 2. **同机跨进程 / 临时落盘边界（IPC）**：**Arrow IPC（Stream & File / Feather V2）**——把内存里对齐的 `Buffer` 原封不动拼起来，前面只加极轻量的 FlatBuffers 头。配合操作系统 `mmap`，打开 100 GB 的 IPC 文件耗时不到 **1 毫秒**。
-3. **跨机器网络边界（RPC）**：**Arrow Flight / Flight SQL**——构建在 gRPC（HTTP/2）之上，却巧妙绕过了 Protobuf 逐字段反序列化，直接流式吞吐原始 IPC 帧，并原生支持 **控制面与数据面分离的多节点并行拉取**，轻松打满万兆乃至百 G 网卡。
+3. **跨机器网络边界（RPC）**：**Arrow Flight / Flight SQL**——构建在 gRPC（底层采用支持多路复用的 HTTP/2 协议）之上，却巧妙绕过了 Protobuf 逐字段反序列化，直接流式吞吐原始 IPC 帧，并原生支持 **控制面与数据面分离的多节点并行拉取**，轻松打满万兆乃至百 G 网卡。
 
 本章将逐层剥开这三大协议的字节帧格式、生命周期闭环与底层源码机制。
 
@@ -18,12 +18,12 @@
 | :--- | :--- | :--- | :--- |
 | **同进程跨语言 (FFI)** | Python 调 Rust 扩展；Spark JVM 经 JNI 调 Comet/Auron | **共享同一虚拟地址空间** | 仅需传递指针与释放契约（零字节拷贝） |
 | **同机跨进程 (IPC)** | 两个独立微服务通过管道/Socket/共享内存/`mmap` 通信 | 独立地址空间（但可共享物理页） | 指针失效，须改用相对偏移量；`mmap` 下零拷贝 |
-| **跨机器网络 (RPC)** | 分布式数仓 Shuffle；BI 客户端远程拉取千万行查询结果 | 完全隔离 | 必须经网卡拷贝字节，但 **反序列化完全可以消灭** |
+| **跨机器网络 (RPC)** | 分布式数仓 Shuffle（跨节点数据重分布）；BI 客户端远程拉取千万行结果 | 完全隔离 | 必须经网卡拷贝字节，但 **反序列化完全可以消灭** |
 
 回顾一下没有 Arrow 时，传统协议在这三道边界上造成的性能灾难：
 
-- **JDBC / ODBC（诞生于 1990 年代的经典行式协议）**：不仅按行逐条序列化，而且天生是 **单 TCP 连接串行拉取**。哪怕后端分布式数仓有 100 台节点并行算出 1000 万行结果，所有数据也必须先汇集到 1 台协调节点，再一行行塞进单条 JDBC 通道，客户端还要在 JVM 里逐行反序列化成几千万个 Java 对象，吞吐常年卡在几十 MB/s。
-- **REST + JSON**：文本编码体积膨胀 3~5 倍，解析浮点数和 UTF-8 转义字符能把多核 CPU 跑满。
+- **JDBC / ODBC（诞生于 1990 年代的经典行式协议）**：不仅按行逐条序列化，而且天生是 **单 TCP（可靠传输层协议）连接串行拉取**。哪怕后端分布式数仓有 100 台节点并行算出 1000 万行结果，所有数据也必须先汇集到 1 台协调节点，再一行行塞进单条 JDBC 通道，客户端还要在 JVM 里逐行反序列化成几千万个 Java 对象，吞吐常年卡在几十 MB/s。
+- **REST（基于 HTTP 的常规 Web API 风格）+ JSON**：文本编码体积膨胀 3~5 倍，解析浮点数和 UTF-8 转义字符能把多核 CPU 跑满。
 - **gRPC + Protobuf**：对传递几 KB 的业务微服务结构体非常优秀，但如果用来传 100 万行表格，Protobuf 必须把每一行每个字段编成 `Varint + Field Tag` 字节流，接收端再逐字段解码并堆分配，序列化税依然高达 60%~75%。
 - **传统 JNI / PySpark Pickle**：早期 PySpark 调用 Python UDF，JVM 要把行数据序列化成 Pickle 字节流经本地 Socket 发给 Python 进程；Spark 社区早期尝试用 C++/Rust 加速时，若走常规 JNI 逐行构造 Java 对象，JNI 转换开销直接吃掉一半以上的原生加速收益！
 
@@ -33,11 +33,11 @@
 
 当两个语言运行时（例如 JVM 与 Rust，或 Python 与 C++）运行在 **同一个操作系统进程** 里时，它们看到的本来就是同一片虚拟内存。既然能直接看到彼此的字节，为什么还要序列化、甚至为什么还要拷贝？
 
-Arrow C Data Interface 提出了一套极其克制的 ABI 规范：**不依赖任何动态链接库、不需要引入任何跨语言运行时、只需双方在内存布局上认同两个纯 C 结构体——`ArrowSchema` 与 `ArrowArray`。**
+Arrow C Data Interface 提出了一套极其克制的 ABI（应用程序二进制接口，约定跨语言结构体布局与调用规范）：**不依赖任何动态链接库、不需要引入任何跨语言运行时、只需双方在内存布局上认同两个纯 C 结构体——`ArrowSchema` 与 `ArrowArray`。**
 
 ### 2.1 `FFI_ArrowSchema` 与 `FFI_ArrowArray` 的真实内存布局
 
-在 `arrow-schema/src/ffi.rs` 和 `arrow-data/src/ffi.rs` 中，这两个结构体均标注了 `#[repr(C)]`，保证每个字段的字节偏移与 C 语言规范逐字节一致：
+在 `arrow-schema/src/ffi.rs` 和 `arrow-data/src/ffi.rs` 中，这两个结构体均标注了 `#[repr(C)]`（强制按 C 语言规则排列字段、禁止 Rust 编译器重排），保证每个字段的字节偏移与 C 语言规范逐字节一致：
 
 - **`FFI_ArrowSchema`**（64 位机上 **72 字节**，9 个指针/整数字段）：用极简的 C 字符串格式码（Format String）递归描述列类型，例如：
   - `"l"` → `Int64`、`"g"` → `Float64`、`"b"` → `Boolean`
@@ -61,11 +61,11 @@ FFI_ArrowArray (#[repr(C)], 64 位机总计 80 字节):
 +--------------------------------------------------------------------+
 ```
 
-注意几个关键规范细节：对于绝大多数常规类型，**`buffers` 指针数组的第 0 号槽位保留给有效性位图（Validity Bitmap）**（无空值则为 `NULL` 指针），第 1 号槽位起是数据/偏移缓冲；但例外包括 `Null` 与 `RunEndEncoded`（0 块缓冲）、`Union`（无有效性位图），而 `Utf8View`/`BinaryView` 在 C Data Interface 中还会在末尾额外附带一块记录所有变长外部缓冲长度的 `i64` 长度数组。另外 `FFI_ArrowArray` 本身并不直接携带每块缓冲的字节长度，导入方会根据逻辑类型、`length`、`offset` 以及偏移缓冲末值自动推算。若需要跨语言传输流式多批次，Arrow 还定义了配套的 **C Stream Interface（`FFI_ArrowArrayStream`）**，这也是 Python 生态 **Arrow PyCapsule 协议**（`__arrow_c_array__` / `__arrow_c_stream__`）的底层基石。
+注意几个关键规范细节：对于绝大多数常规类型，**`buffers` 指针数组的第 0 号槽位保留给有效性位图（Validity Bitmap）**（无空值则为 `NULL` 指针），第 1 号槽位起是数据/偏移缓冲；但例外包括 `Null` 与 `RunEndEncoded`（0 块缓冲）、`Union`（无有效性位图），而 `Utf8View`/`BinaryView` 在 C Data Interface 中还会在末尾额外附带一块记录所有变长外部缓冲长度的 `i64` 长度数组。另外 `FFI_ArrowArray` 本身并不直接携带每块缓冲的字节长度，导入方会根据逻辑类型、`length`、`offset` 以及偏移缓冲末值自动推算。若需要跨语言传输流式多批次，Arrow 还定义了配套的 **C Stream Interface（`FFI_ArrowArrayStream`）**，这也是 Python 生态 **Arrow PyCapsule 协议**（利用 Python 原生 `PyCapsule` 指针封装对象实现的 `__arrow_c_array__` / `__arrow_c_stream__` 零拷贝交换协议）的底层基石。
 
 ### 2.2 端到端生命周期闭环：Spark Comet / Auron (incubating) 跨 JNI 实战
 
-跨语言零拷贝最怕的不是传过去，而是 **“传过去之后内存什么时候释放、由谁释放”**。Rust 用 `std::alloc`，Java 堆外用 Netty `ArrowBuf`，Python/C++ 用 `jemalloc`——如果消费方错误地用自己的 `free` 去释放生产方的内存，进程会瞬间段错误崩溃！
+跨语言零拷贝最怕的不是传过去，而是 **“传过去之后内存什么时候释放、由谁释放”**。Rust 用 `std::alloc`，Java 堆外用 Netty（Java 高性能网络与堆外内存框架）`ArrowBuf`，Python/C++ 用 `jemalloc`（高并发内存分配器）——如果消费方错误地用自己的 `free` 去释放生产方的内存，进程会瞬间段错误崩溃！
 
 C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了跨语言释放难题。我们以 **Apache Spark Comet / Auron (incubating)**（JVM 与 Rust 双向互传 `RecordBatch`）为例，追踪完整生命周期：
 
@@ -96,7 +96,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 
 ## 3. 第二层（同机跨进程 / 文件）：Arrow IPC 格式深度剖析
 
-当数据需要离开当前进程——发给本机另一个微服务进程（管道 / Unix Socket / 共享内存），或者作为临时 Shuffle / AI 数据集落盘到 NVMe SSD 时，虚拟内存地址失效了，C Data Interface 不再适用。
+当数据需要离开当前进程——发给本机另一个微服务进程（管道 / Unix Socket 本机套接字 / 共享内存），或者作为临时 Shuffle / AI 数据集落盘到 NVMe（高速 PCIe 协议）SSD 时，虚拟内存地址失效了，C Data Interface 不再适用。
 
 **Arrow IPC（`arrow-ipc` crate）** 用最朴素的方式接棒：**把内存里那几块 64 字节对齐的 `Buffer` 原封不动地首尾拼成一块 Raw Body 写出去，前面只加一个极轻量的 FlatBuffers 元数据头，记录每块缓冲在 Body 中的 `(offset, length)`。**
 
@@ -128,7 +128,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 `arrow-ipc` 提供两种互补的封装形态：
 
 1. **流式格式（`StreamWriter` / `StreamReader`）**：
-   - 先发 1 条 `Schema` 消息，接着按顺序源源不断发送 `DictionaryBatch`（可选）和 `RecordBatch` 消息，最后以 `0xFFFFFFFF + 0x00000000`（8 字节 EOF 标记）收尾；
+   - 先发 1 条 `Schema` 消息，接着按顺序源源不断发送 `DictionaryBatch`（可选）和 `RecordBatch` 消息，最后以 `0xFFFFFFFF + 0x00000000`（8 字节 EOF 即 End of File 流结束标记）收尾；
    - 适合管道（stdin/stdout）、Unix Socket、网络流和无限数据流，缺点是不支持随机跳转。
 2. **文件格式（`FileWriter` / `FileReader`，即 Feather V2 / `.arrow` 文件）**：
    - 文件头写 6 字节魔数 `"ARROW1"` + 2 字节填充（共 8 字节）；
@@ -175,7 +175,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 
 协调节点根本不需要中转海量结果数据，只需返回轻量的 **`FlightInfo`**（包含结果 `Schema`、总行数/字节数估算以及多个 `FlightEndpoint` 列表，每个 Endpoint 带有一个不透明取货凭证 **`Ticket`**）。客户端拿到 `FlightInfo` 后，可以瞬间开启 16 条甚至 64 条并发 `DoGet(Ticket)` 流直连所有数据节点，轻松打满万兆乃至百 G 网卡！
 
-除了 `GetFlightInfo` + `DoGet` 拉数之外，`FlightService` 还提供 `DoPut`（批量上传写入）、`DoExchange`（双向流式交换）、`DoAction`（自定义管理动作）、`GetSchema`、`PollFlightInfo`（长查询轮询）与 `Handshake`（鉴权握手，底层原生支持 gRPC TLS 与 HTTP/2 窗口背压）。在此之上，**Arrow Flight SQL** 则将 SQL 查询执行、预处理语句（Prepared Statement）和目录元数据（表/列列表）标准化为一组固定 Flight 指令，成为取代 JDBC/ODBC 的新一代数据库驱动标准。
+除了 `GetFlightInfo` + `DoGet` 拉数之外，`FlightService` 还提供 `DoPut`（批量上传写入）、`DoExchange`（双向流式交换）、`DoAction`（自定义管理动作）、`GetSchema`、`PollFlightInfo`（长查询轮询）与 `Handshake`（鉴权握手，底层原生支持 gRPC TLS 传输层加密与 HTTP/2 窗口背压）。在此之上，**Arrow Flight SQL** 则将 SQL 查询执行、预处理语句（Prepared Statement）和目录元数据（表/列列表）标准化为一组固定 Flight 指令，成为取代 JDBC/ODBC 的新一代数据库驱动标准。
 
 ### 4.2 为什么 Flight 跑在 gRPC 之上却免除了逐字段反序列化？
 
@@ -194,7 +194,7 @@ message FlightData {
 
 Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，而是把 Protobuf 降级成了一个极薄的信封，**直接把原始 Arrow IPC 的 `data_header` 和 `data_body` 作为两个连续的 `bytes` 字段塞了进去**！
 
-在 `arrow-flight`（基于 `tonic` + `prost`）中，需要客观理解它的拷贝边界与分片优化：
+在 `arrow-flight`（基于 Rust 的 `tonic` 异步 gRPC 框架与 `prost` Protobuf 编解码库）中，需要客观理解它的拷贝边界与分片优化：
 1. **免除逐字段反序列化（但仍有若干次内存拷贝）**：发送端 IPC 编码器会把多列缓冲拼入连续字节流再经 `tonic` 写出；接收端 `tonic` 从 HTTP/2 帧重组出 `prost::bytes::Bytes`，而 `bytes::Bytes → arrow_buffer::Buffer` 这一跳是零拷贝的（若 `data_body` 起始地址未满足目标对齐要求，IPC 解码器会做一次快速 `memcpy` 重对齐）。虽然存在少量线性 `memcpy`，但彻底消灭了 CPU 最昂贵的逐字段 Varint 解码与海量小对象堆分配！
 2. **自动拆分大 `RecordBatch` 适配 gRPC 帧上限**：gRPC 默认单条消息上限通常为 **4 MiB**，直接发送一个 32 MiB 的 `RecordBatch` 会立刻触发 `Status::out_of_range` 报错。`arrow-flight` 的高层流式编码器 `FlightDataEncoderBuilder` 内置了 **`GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES = 2,097,152`（2 MiB 软上限）** 的默认分片目标，会自动把超大 `RecordBatch` 按行零拷贝切分成多条安全的 `FlightData` 帧保序发送（注意接收端 `FlightRecordBatchStream` 看到的是拆分后的子批次）。
 
@@ -209,7 +209,7 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 | **JDBC / ODBC** | 跨网络 | 极高（逐行拆包 + 堆分配） | 单流串行 | 10～80 MB/s | 传统 OLTP 业务查询 |
 | **gRPC + Protobuf** | 跨网络 | 较高（逐字段 Varint 解码） | 需自行分片 | 200～500 MB/s | 微服务常规小包 RPC |
 | **Arrow Flight / Flight SQL** | 跨网络 | **无逐字段反序列化**（直传 IPC 帧） | **原生多端点并行流** | **数 GB/s ～ 跑满网卡** | 分布式 Shuffle、BI/数仓导出 |
-| **Arrow IPC (`mmap`)** | 同机跨进程 / 文件 | **零**（按需缺页切片） | 多进程并发只读 | **内存带宽级（数十 GB/s）** | 本地 Spill、Feather、AI 数据集 |
+| **Arrow IPC (`mmap`)** | 同机跨进程 / 文件 | **零**（按需缺页切片） | 多进程并发只读 | **内存带宽级（数十 GB/s）** | 本地 Spill（内存溢写）、Feather、AI 数据集 |
 | **C Data Interface** | 同进程跨语言 | **绝对为零**（仅传 80B/72B 结构体） | 同进程直接零拷贝交接 | **微秒以内元数据交接** | Spark Comet/Auron JNI、PyArrow |
 
 ---
@@ -217,12 +217,12 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 ## 6. 性能收益与适用边界
 
 这套三层传输体系正在重构整个数据与 AI 基础设施的互联方式：
-- **数仓导出与 BI 加速**：Dremio、InfluxDB 3.0、ClickHouse、Apache Doris、StarRocks 等原生支持 Arrow Flight / Flight SQL（同时 Snowflake、BigQuery Storage Read API、Databricks Cloud Fetch 也通过自有 Arrow 结果协议与 ADBC 返回列式数据），客户端拉取千万行结果集的速度普遍比传统 JDBC 快 **10× 到 50×**。
+- **数仓导出与 BI 加速**：Dremio、InfluxDB 3.0、ClickHouse、Apache Doris、StarRocks 等原生支持 Arrow Flight / Flight SQL（同时 Snowflake、BigQuery Storage Read API、Databricks Cloud Fetch 也通过自有 Arrow 结果协议与 ADBC——Arrow Database Connectivity 列式数据库连接标准——返回列式数据），客户端拉取千万行结果集的速度普遍比传统 JDBC 快 **10× 到 50×**。
 - **跨语言混血架构零损耗**：你可以放心地用 Python 编排 AI 训练、用 Java 跑 Spark 调度、用 Rust 写核心向量化算子，三者通过 C Data Interface 与 Flight 零损耗无缝衔接。
 
 同时也必须牢记以下 **适用边界与工程坑点**：
 1. **不要用 Arrow Flight 替代普通微服务小包 RPC**：如果接口每次只查 1 个用户的昵称和头像，Schema 元数据和 IPC 帧头开销比业务数据本身还大，标准 gRPC + Protobuf 或 JSON 依然是最佳选择。Arrow Flight 只在批量表格传输（数千行到上亿行）时展现威力。
-2. **IPC `mmap` 的生命周期契约**：使用 `mmap` 零拷贝读取 IPC 文件时，在所有进程释放对应 `Buffer` 之前，底层文件既不能被 **截断（truncate，会触发致命 `SIGBUS` 信号崩溃）**，也不能被 **原地覆写（会静默破坏正在读取的数据，违背 Rust `&[u8]` 不可变假设而触发 UB——这也是 `Mmap::map` 为 `unsafe` 的原因）**。生产中应采用“写新文件 + 原子 `rename`”替代原地修改。
+2. **IPC `mmap` 的生命周期契约**：使用 `mmap` 零拷贝读取 IPC 文件时，在所有进程释放对应 `Buffer` 之前，底层文件既不能被 **截断（truncate，会触发致命 `SIGBUS` 信号崩溃）**，也不能被 **原地覆写（会静默破坏正在读取的数据，违背 Rust `&[u8]` 不可变假设而触发 UB 即未定义行为——这也是 `Mmap::map` 为 `unsafe` 的原因）**。生产中应采用“写新文件 + 原子 `rename`”替代原地修改。
 3. **FFI 跨语言导入绝不会自动校验！**：`arrow_array::ffi::from_ffi` 是一个 **`unsafe fn`**，它默认信任外部生产方并跳过全量数据校验（仅对未对齐缓冲做重对齐）。如果外部 C/Java/Python 来源不可信，导入后 **必须显式调用 `ArrayData::validate_full()`**（O(N) 校验偏移与 UTF-8，且仍无法防御外部传入的悬垂指针或错误长度）。
 
 ---

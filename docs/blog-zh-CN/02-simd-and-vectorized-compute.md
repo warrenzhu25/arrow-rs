@@ -2,7 +2,7 @@
 
 第 1 章我们把数据按列整齐、对齐地排进了内存。但这只是上半场。下半场的灵魂问题是：**同样是对 1000 万行数据做过滤、加法、聚合和排序，为什么 `arrow-rs` 的计算内核能比朴素手写循环快 10 倍甚至 50 倍？**
 
-答案并不神秘，也没有黑魔法。现代超标量 CPU 是一台极度挑食的性能怪兽——它有三大核心引擎：**SIMD 向量单元**、**深度指令流水线（分支预测）** 和 **多级高速缓存**。写一个“逻辑正确”的算子只需 10 分钟，但写一个能让这三大引擎同时跑满的算子，必须围绕四条铁律做极致设计：
+答案并不神秘，也没有黑魔法。现代超标量 CPU（单周期可并行发射多条指令的处理器）是一台极度挑食的性能怪兽——它有三大核心引擎：**SIMD 向量单元**、**深度指令流水线（分支预测）** 和 **多级高速缓存**。写一个“逻辑正确”的算子只需 10 分钟，但写一个能让这三大引擎同时跑满的算子，必须围绕四条铁律做极致设计：
 
 1. **消灭热循环里的条件分支**（特别是空值检查和短路逻辑）；
 2. **用干净的连续切片“讨好”LLVM 自动向量化**，而不是盲目手写脆弱的平台汇编；
@@ -22,7 +22,7 @@
 常规的 CPU 算术指令叫做 **标量指令（SISD，Single Instruction, Single Data）**：一条 `ADD` 指令把两个 32 位整数相加，算出 1 个结果。
 
 而过去二十年里，几乎所有主流服务器与桌面 CPU 都配备了宽大的 **向量寄存器（Vector Register）**，支持 **SIMD（Single Instruction, Multiple Data，单指令多数据）**：
-- **ARM NEON / x86 SSE**：128 位宽，一条指令同时处理 **4 个 `i32`/`f32`** 或 **2 个 `i64`/`f64`**；
+- **ARM NEON / x86 SSE（Streaming SIMD Extensions，x86 128 位向量指令集）**：128 位宽，一条指令同时处理 **4 个 `i32`/`f32`** 或 **2 个 `i64`/`f64`**；
 - **x86 AVX2**：256 位宽，一条指令同时处理 **8 个 `i32`/`f32`** 或 **4 个 `i64`/`f64`**；
 - **x86 AVX-512**：512 位宽，一条指令同时处理 **16 个 `i32`/`f32`** 或 **8 个 `i64`/`f64`**。
 
@@ -37,6 +37,8 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
   YMM2: [ c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] ]
 ```
 
+> **图注**：`YMM0`、`YMM2` 是 x86 AVX2 架构下的 256 位宽向量寄存器名称。
+
 算一笔简单的吞吐账：在一颗 3 GHz 的现代 CPU 核心上，配合双发射 AVX2 向量单元，理论峰值每秒可执行超过 **480 亿次** `i32` 加法（对应约 192 GB/s 的数据吞吐）——这已经远远超过了单核能分到的内存带宽（约 20~40 GB/s）！换句话说，**一旦成功触发 SIMD，简单算术和过滤算子就会从“CPU 算不过来（Compute-Bound）”彻底变成“内存喂不过来（Memory-Bandwidth-Bound）”**，达到了物理硬件的理论天花板。
 
 ### 1.2 分支预测失败（Branch Misprediction）：流水线的急刹车
@@ -50,7 +52,7 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
 
 算一笔账：对 1000 万行数据做循环，如果每行有 50% 概率分支预测失败，光“急刹车重来”就会白白烧掉 `5,000,000 × 18 周期 = 90,000,000 周期`（在 3 GHz CPU 上整整浪费 **30 毫秒**），而同样 1000 万个 `i32`（两列读 + 一列写共 120 MB 内存流量，按单核 20 到 40 GB/s 计）用无分支 SIMD 做加法本身只需要约 **3 到 6 毫秒**！
 
-### 1.3 火山模型 vs 向量化执行 vs JIT 代码生成
+### 1.3 火山模型 vs 向量化执行 vs JIT（即时编译）代码生成
 
 在数据库历史上，查询执行引擎演化出了三条代表性路线：
 
@@ -74,7 +76,7 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
 
 ## 2. 秘诀一：无分支算术与空值分离（`arrow-arith`）
 
-假设要计算两列可空整数相加 `a + b`。按照 SQL 三值逻辑，只要 `a[i]` 为 NULL 或 `b[i]` 为 NULL，结果 `c[i]` 就必须是 NULL。
+假设要计算两列可空整数相加 `a + b`。按照 SQL 三值逻辑（Three-Valued Logic，含 True / False / NULL 三种真值），只要 `a[i]` 为 NULL 或 `b[i]` 为 NULL，结果 `c[i]` 就必须是 NULL。
 
 ### 反面教材：把空值判断塞进算术循环
 
@@ -110,7 +112,7 @@ for i in 0..len {
 
 拆解这两个阶段：
 - **阶段 1（空值传播）**：调用 `NullBuffer::union(a.logical_nulls().as_ref(), b.logical_nulls().as_ref())`。如果两边都没空值，直接返回 `None`（零开销）；如果只有一边有空值，直接 O(1) 克隆其 `NullBuffer`；如果两边都有空值，对两个底层位图做按位与（`&`），一条 64 位整数指令一次合并 64 行的空值状态，100 万行只需 ~15,625 次按位与（耗时仅几十微秒）。
-- **阶段 2（无分支纯数值计算）**：直接对底层连续切片 `a.values()` 和 `b.values()` 做 `.iter().zip().map(|(l, r)| op(*l, *r)).collect()`。因为输入是连续对齐的定长切片、迭代器满足 `TrustedLen`（一次性精确分配输出 `Vec` 容量，无扩容重分配）、且循环体内部 **没有任何 `if` 分支**，LLVM 后端会自动将其向量化为 AVX2 / AVX-512 / NEON 指令！
+- **阶段 2（无分支纯数值计算）**：直接对底层连续切片 `a.values()` 和 `b.values()` 做 `.iter().zip().map(|(l, r)| op(*l, *r)).collect()`。因为输入是连续对齐的定长切片、迭代器满足 `TrustedLen`（Rust 迭代器契约，承诺精确长度以便一次性分配输出 `Vec` 容量、无扩容重分配）、且循环体内部 **没有任何 `if` 分支**，LLVM 后端会自动将其向量化为 AVX2 / AVX-512 / NEON 指令！
 
 对于 NULL 槽位里算出来的“垃圾值”，由于结果位图对应比特已经被按位与成了 `0`，下游所有算子都会将其视作 NULL 忽略。**多算几个无害的垃圾值，换来消灭 100 万次分支预测和 8×~16× 的 SIMD 并行吞吐，这笔买卖划算到极致！**
 
@@ -121,7 +123,7 @@ for i in 0..len {
 2. **链式表达式的零分配复用（`binary_mut`）**：
    对于 `(a + b) * c - d` 这类链式算术表达式，如果每一步都新分配一块结果内存，带宽会被中间缓冲区吃掉一半。`arrow-arith` 的 `binary_mut` 会检查左操作数 `a` 底层 `Buffer` 的 `Arc` 引用计数是否为 `1`（独占所有权且为 `Deallocation::Standard`）：若满足，直接原地覆写结果零分配；若底层缓冲仍被共享，则直接返回 `Err(a)` 把原数组完整退回给调用方，由调用方决定是否回退到新分配路径。
 3. **向量化聚合（`sum` / `min` / `max`）的浮点陷阱**：
-   对整数列求和（`sum`）可直接连续累加触发 SIMD；但 IEEE 754 **浮点数加法不满足结合律**（`(a + b) + c` 与 `a + (b + c)` 存在舍入差异），LLVM 默认不敢把单个浮点累加器自动向量化。为此 `arrow-arith::aggregate` 采用 **多路独立累加器（如 64 槽固定小数组块累加）** 或显式分块归约，把数据依赖链拆成多条并行流水线，同时兼顾空值位图分块掩码清零，让浮点求和也能跑满 SIMD！
+   对整数列求和（`sum`）可直接连续累加触发 SIMD；但 IEEE 754（计算机浮点数国际通用标准）**浮点数加法不满足结合律**（`(a + b) + c` 与 `a + (b + c)` 存在舍入差异），LLVM 默认不敢把单个浮点累加器自动向量化。为此 `arrow-arith::aggregate` 采用 **多路独立累加器（如 64 槽固定小数组块累加）** 或显式分块归约，把数据依赖链拆成多条并行流水线，同时兼顾空值位图分块掩码清零，让浮点求和也能跑满 SIMD！
 
 ---
 
@@ -132,8 +134,8 @@ for i in 0..len {
 > **极其关键的生产编译提示**：默认 `cargo build --release` 在 `x86_64` 平台上为了兼容二十年前的老 CPU，只启用 **SSE2（128 位）**，且 `arrow-rs` 默认不做运行时动态指令集分发！要想在生产服务器真正释放 **AVX2（256 位）或 AVX-512（512 位）** 的 2× 到 4× 额外加速，编译时务必显式传入 `RUSTFLAGS="-C target-cpu=native"`（或指定目标集群的最低基线如 `-C target-cpu=x86-64-v3`）。
 
 为什么 `arrow-rs` 坚持自动向量化而非手写汇编？
-1. **跨架构可移植性**：今天云原生集群既有 Intel/AMD 的 x86_64（AVX2 / AVX-512），也有 AWS Graviton / Apple Silicon 的 ARM64（NEON / SVE），还有 WebAssembly（wasm32）。手写汇编意味着每个算子都要维护 3 到 4 套极易出错的 `#[cfg(target_arch)]` 分支；
-2. **Rust + LLVM 的强别名保证**：C/C++ 里指针可能互相重叠（Aliasing），编译器经常不敢自动向量化；而 Rust 的借用规则在编译期向 LLVM 保证了 `&[T]` 与 `&mut [T]` 绝对不重叠（`noalias`），只要循环满足“连续切片 + 无分支 + 定长步长”，LLVM 自动生成的 SIMD 机器码往往和专家手写汇编不相上下。
+1. **跨架构可移植性**：今天云原生集群既有 Intel/AMD 的 x86_64（AVX2 / AVX-512），也有 AWS Graviton / Apple Silicon 的 ARM64（NEON / SVE，其中 SVE 是 ARM 新一代可变宽向量指令集），还有 WebAssembly（wasm32）。手写汇编意味着每个算子都要维护 3 到 4 套极易出错的 `#[cfg(target_arch)]` 分支；
+2. **Rust + LLVM 的强别名保证**：C/C++ 里指针可能互相重叠（Aliasing），编译器经常不敢自动向量化；而 Rust 的借用规则在编译期向 LLVM 保证了 `&[T]` 与 `&mut [T]` 绝对不重叠（即 `noalias` 优化属性），只要循环满足“连续切片 + 无分支 + 定长步长”，LLVM 自动生成的 SIMD 机器码往往和专家手写汇编不相上下。
 
 回顾第 1 章我们看到的 `Buffer` 存裸指针 `ptr` 而非 `offset`，以及本章后面的“按位与 `&` 代替短路 `&&`”，全都是为了扫除阻碍 LLVM 自动向量化的绊脚石。
 
@@ -190,13 +192,13 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
    `indices.values().iter().fold(true, |ok, &i| ok & (i >= 0) & (i < len))`
    用无分支按位与 `&` 一口气用 SIMD 扫完整个数组！正常情况下 99.99% 的输入都合法，整段检查跑得飞快；只有最终结果为 `false` 时，才进入慢路径排查究竟是 NULL 槽位里的脏索引还是真的越界。
 2. **编译期常量泛型消除边界检查（`const VALIDATE_INDICES: bool`）**：
-   核心函数 `take_native<T, I, const VALIDATE_INDICES: bool>` 故意标记了 `#[inline(never)]`（防止过度内联撑爆 CPU 指令缓存 L1i），并在 `VALIDATE_INDICES == false` 分支使用 `values.get_unchecked(index)`。由于 `VALIDATE_INDICES` 是编译期常量，编译器会为 `VALIDATE_INDICES = false` 生成完全无边界检查的极紧凑机器码——当调用方已经做过统一边界校验（如 `take_arrays_unchecked`）时，热循环里彻底消灭越界检查分支。
+   核心函数 `take_native<T, I, const VALIDATE_INDICES: bool>` 故意标记了 `#[inline(never)]`（防止过度内联撑爆 CPU 一级指令缓存 L1i），并在 `VALIDATE_INDICES == false` 分支使用 `values.get_unchecked(index)`。由于 `VALIDATE_INDICES` 是编译期常量，编译器会为 `VALIDATE_INDICES = false` 生成完全无边界检查的极紧凑机器码——当调用方已经做过统一边界校验（如 `take_arrays_unchecked`）时，热循环里彻底消灭越界检查分支。
 
 ### 4.3 `arrow-select::interleave`：多路归并的利器
 
 `take` 只能从 **单个数组** 中按行号重排；而在分布式排序的 **K 路归并（SortPreservingMerge）** 或 **多批次 Hash Join 探查输出** 中，我们需要同时从 `N` 个 `RecordBatch` 中交错拼出一个新批次——输入下标是一组二元组 `indices: &[(batch_idx, row_idx)]`（例如 `[(0, 5), (2, 1), (0, 6), (1, 9)]`）。
 
-如果热循环里每次都通过 `&dyn Array` 做动态分发（vtable 查找）去读第 `batch_idx` 个数组，性能会大幅下降。`arrow-select/src/interleave.rs` 的优化非常干净：**在进入循环前，一次性把所有 `N` 个输入数组向下转型（downcast）为具体切片，并预先抽取出 `Vec<Option<(&[u8], usize)>>` 空值位图切片表**。热循环中只剩下 O(1) 的数组查表和单次位读取，彻底消灭虚函数调用。
+如果热循环里每次都通过 `&dyn Array` 做动态分发（vtable 虚函数表查找）去读第 `batch_idx` 个数组，性能会大幅下降。`arrow-select/src/interleave.rs` 的优化非常干净：**在进入循环前，一次性把所有 `N` 个输入数组向下转型（downcast）为具体切片，并预先抽取出 `Vec<Option<(&[u8], usize)>>` 空值位图切片表**。热循环中只剩下 O(1) 的数组查表和单次位读取，彻底消灭虚函数调用。
 
 ---
 
@@ -225,7 +227,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
 
 原因很简单：快速排序或归并排序在每次比较第 `i` 行和第 `j` 行时，CPU 必须先跳到 `city` 列的第 `i`/`j` 处，再跳到 `age` 列的第 `i`/`j` 处，再跳到 `score` 列的第 `i`/`j` 处——**单次比较触发多达 6 次随机缓存行缺失！**
 
-为此，`arrow-rs` 专门打造了 **`arrow-row` crate（`RowConverter`）**，做了一个充满工程智慧的“反向妥协”：**临时把参与排序的那几列，编码成一种“按无符号字节字典序直接可比（memcmp-equivalent）”的紧凑行格式！**
+为此，`arrow-rs` 专门打造了 **`arrow-row` crate（`RowConverter`）**，做了一个充满工程智慧的“反向妥协”：**临时把参与排序的那几列，编码成一种“可直接按无符号字节序做 `memcmp`（连续内存逐字节比较）的紧凑行格式”！**
 
 它是如何做到让任意类型（负数、浮点数、降序、NULLS FIRST/LAST、变长字符串）全部都能直接按无符号字节 `memcmp` 比较的？原理极其精妙：
 - **空值前缀字节**：非空值固定前缀 `0x01`，NULL 则按 `SortOptions.nulls_first` 编为 `0x00`（`NULLS FIRST`）或 `0xFF`（`NULLS LAST`），且该空值哨兵不受 `DESC` 反转影响；
@@ -258,7 +260,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
    - 计算 `amount > 100.0`：在 8192 个连续 `f64`（正好 64 KB，稳稳装进 L2 缓存）上无分支执行 SIMD 比较，每条 AVX2 指令产出 4 个比较结果，用位打包指令写入仅 **1 KB**（`8192 ÷ 8` 字节）的 `BooleanBuffer` `m1`；若 `amount` 有 `NullBuffer`，直接复制引用。
    - 计算 `status = 200`：同理在 `Int32Array`（32 KB）上用 AVX2 一次比较 8 个 `i32`，产出 1 KB 的 `m2`。
 2. **布尔掩码合并（`arrow-arith::boolean::and_kleene`）**：
-   - 使用 SQL 三值逻辑（Kleene 逻辑：`false AND NULL = false`，`true AND NULL = NULL`，区别于普通 `and` 只要有一边 NULL 就得 NULL），对 `m1` 和 `m2` 的底层 1 KB 位图按 64 位整数块做位运算（仅需百余次 `u64` 指令，耗时在百纳秒级），得到最终 `BooleanArray` 掩码 `pred`。
+   - 使用 SQL 标准三值逻辑（Kleene 3VL 克莱尼三值逻辑：`false AND NULL = false`，`true AND NULL = NULL`，区别于普通 `and` 只要有一边 NULL 就得 NULL），对 `m1` 和 `m2` 的底层 1 KB 位图按 64 位整数块做位运算（仅需百余次 `u64` 指令，耗时在百纳秒级），得到最终 `BooleanArray` 掩码 `pred`。
 3. **空值归一化与策略选择（`arrow-select::filter`）**：
    - 调用 `prep_null_mask_filter(&pred)` 将 NULL 转为 `false`；
    - `popcnt` 统计出命中 800 行（保留率 `800 ÷ 8192 ≈ 9.8% ≤ 80%`）；

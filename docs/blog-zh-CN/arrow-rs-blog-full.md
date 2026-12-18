@@ -21,7 +21,7 @@
 ## Apache Arrow-rs 原理与架构设计：从列式内存到云原生数据引擎
 
 > 一本面向通用软件工程师的 **独立完整技术读本**（基于 `apache/arrow-rs` `60.2.0` 发布版本，Rust Edition 2024）。
-> 零前置门槛——不假设你熟悉 Rust 所有权、CPU 缓存行、SIMD 向量指令或 Parquet 编码；
+> 零前置门槛——不假设你熟悉 Rust 所有权、CPU 缓存行、SIMD（单指令多数据，一条 CPU 指令并行处理多份数据）向量指令或 Parquet（主流列式磁盘存储文件格式）编码；
 > 不需要翻阅源码，仅通过本书的字节级布局图、数值带宽账、端到端走查与生产调优手册，即可系统吃透 `arrow-rs` 的核心原理、工程权衡与实战排障之道。
 
 ---
@@ -30,16 +30,16 @@
 
 在现代云原生大数据与 AI 基础设施领域，几乎所有新一代高性能引擎——**Apache DataFusion**、**Apache DataFusion Comet**、**Apache Auron (incubating)**、**InfluxDB 3.0**、**GreptimeDB**、**OpenObserve**、**Lance**——都不约而同地选择了 **`apache/arrow-rs`** 作为共同底座。
 
-但如果你直接打开 `apache/arrow-rs` 仓库，迎面而来的是二十余个细粒度 crate、各种 `Buffer` / `ScalarBuffer` / `ArrayData` / `GenericByteViewArray` / `RowSelection` / `FFI_ArrowArray` 类型，以及大量严谨的 `unsafe` 内存契约。
+但如果你直接打开 `apache/arrow-rs` 仓库，迎面而来的是二十余个细粒度 crate（Rust 中的库/包单元）、各种 `Buffer` / `ScalarBuffer` / `ArrayData` / `GenericByteViewArray` / `RowSelection` / `FFI_ArrowArray` 类型，以及大量严谨的 `unsafe`（Rust 中跳过编译期检查、由开发者手动兜底安全契约的代码块）内存契约。
 
 本书的目标是把这堵高墙彻底拆平：**不依赖阅读源码，从计算机体系结构的第一性原理出发，把每一层抽象背后的硬件直觉、字节布局、真实机制、性能边界与生产调优彻底讲透**：
 
 1. **终结序列化税**：为什么早期大数据跨系统流水线（据 Arrow 社区早期基准报告）常将 70% 到 80% 的 CPU 浪费在格式转换上，以及 Arrow 如何用“内存即协议”统一生态。
-2. **吃透每一块字节**：64B/128B 对齐分配策略、`Arc<Bytes>` 零拷贝切片、1 bit/元素空值位图、以及革命性的 `StringView`（German Strings）与字典编码。
-3. **榨干现代 CPU**：无分支空值传播如何触发 LLVM 自动向量化、`filter` 的四档选择率变速箱、以及 `arrow-row` 反向列转行的排序加速术。
-4. **打通磁盘与对象存储**：Parquet 的 PAX 物理结构、五大列式编码、四级谓词下推与延迟物化（`RowSelection` + `RowFilter`），以及面向 S3 的 Sans-IO 异步架构。
-5. **跨越三道物理边界**：C Data Interface 同进程跨语言零拷贝（Spark Comet / PyArrow）、Arrow IPC `mmap` 秒开百 GB 文件、以及 Arrow Flight 多端点并行 RPC。
-6. **守住安全与生产底线**：Rust 编译期所有权 + `force_validate` 五大内存安全防线，以及完整的容量估算公式、配置调优矩阵、六大排障实录与十大架构级 FAQ。
+2. **吃透每一块字节**：64B/128B 对齐分配策略、`Arc<Bytes>`（`Arc` 即原子引用计数，实现只读字节块的零拷贝共享切片）、1 bit/元素空值位图、以及革命性的 `StringView`（又称 German Strings，将短串与前缀直接内联到 16 字节定长槽位中的字符串格式）与字典编码。
+3. **榨干现代 CPU**：无分支空值传播如何触发 LLVM（现代编译器优化后端，负责生成高效机器码）自动向量化、`filter` 的四档选择率变速箱、以及 `arrow-row` 反向列转行的排序加速术。
+4. **打通磁盘与对象存储**：Parquet 的 PAX（先水平切块、块内再按列存储的混合布局）物理结构、五大列式编码、四级谓词下推与延迟物化（`RowSelection` + `RowFilter`），以及面向 S3 等云端对象存储的 Sans-IO（将编解码状态机与底层网络/磁盘 I/O 解耦的架构模式）异步架构。
+5. **跨越三道物理边界**：C Data Interface（Arrow 跨语言同进程零拷贝交换的 C 结构体标准，支撑 Spark Comet / PyArrow）、Arrow IPC（Inter-Process Communication，进程间通信二进制格式）配合 `mmap`（内存映射，把文件直接映射到进程虚拟地址空间）秒开百 GB 文件、以及 Arrow Flight 多端点并行 RPC（远程过程调用）。
+6. **守住安全与生产底线**：Rust 编译期所有权 + `force_validate` 五大内存安全防线，以及完整的容量估算公式、配置调优矩阵、六大排障实录与十大架构级 FAQ（常见问题解答）。
 
 ---
 
@@ -70,6 +70,8 @@
 +--------------------------------------------------------------------+
 ```
 
+> **图注（首次出现术语速览）**：**gRPC** 是基于 HTTP/2 的高性能 RPC 通信框架；**FlatBuffers** 是无需解包即可直接随机访问元数据的零拷贝序列化格式；**Schema / Field / DataType** 分别描述整张表的结构、单个字段与数据类型；**Buffer / NullBuffer / ArrayData** 是底层的对齐字节缓冲区、空值位图与通用数组元数据载体。
+
 ---
 
 ## 全书阅读路线图（7 章正文 + 术语表）
@@ -77,11 +79,11 @@
 | 章节 | 文件 | 核心主题与解决的问题 | 延伸源码参考 |
 | :--- | :--- | :--- | :--- |
 | **第 0 章** | [00-why-apache-arrow.md](./00-why-apache-arrow.md) | 为什么需要 Apache Arrow：行存 vs 列存带宽账、序列化税、统一内存标准与 `arrow-rs` 全景 | [源码指南总览](../study-guide/README.md) |
-| **第 1 章** | [01-columnar-memory-and-zero-copy.md](./01-columnar-memory-and-zero-copy.md) | 列式内存布局与零拷贝：128B/64B 对齐、`Buffer`/`Arc<Bytes>`、空值位图、`StringView`、字典与 `RecordBatch` | [第 1 章](../study-guide/01-columnar-memory-and-arrow-buffer.md) · [第 2 章](../study-guide/02-array-hierarchy-stringview-and-dictionary.md) |
-| **第 2 章** | [02-simd-and-vectorized-compute.md](./02-simd-and-vectorized-compute.md) | SIMD 与向量化计算内核：无分支空值传播、LLVM 自动向量化、`filter`/`take`/`interleave`、Top-K 与 `arrow-row` | [第 3 章](../study-guide/03-compute-kernels-simd-and-selection.md) |
-| **第 3 章** | [03-parquet-storage-and-encodings.md](./03-parquet-storage-and-encodings.md) | Parquet 存储与编码艺术：PAX 物理结构、五大编码、Dremel 级别、四级下推与延迟物化、Sans-IO 异步读取与写入内存控制 | [第 5 章](../study-guide/05-parquet-reader-writer-and-encoding.md) |
+| **第 1 章** | [01-columnar-memory-and-zero-copy.md](./01-columnar-memory-and-zero-copy.md) | 列式内存布局与零拷贝：128B/64B 对齐、`Buffer`/`Arc<Bytes>`、空值位图、`StringView`、字典与 `RecordBatch`（列式内存二维数据批） | [第 1 章](../study-guide/01-columnar-memory-and-arrow-buffer.md) · [第 2 章](../study-guide/02-array-hierarchy-stringview-and-dictionary.md) |
+| **第 2 章** | [02-simd-and-vectorized-compute.md](./02-simd-and-vectorized-compute.md) | SIMD 与向量化计算内核：无分支空值传播、LLVM 自动向量化、`filter`/`take`/`interleave`、Top-K（取前 K 极值）与 `arrow-row` | [第 3 章](../study-guide/03-compute-kernels-simd-and-selection.md) |
+| **第 3 章** | [03-parquet-storage-and-encodings.md](./03-parquet-storage-and-encodings.md) | Parquet 存储与编码艺术：PAX 物理结构、五大编码、Dremel（Google 提出的嵌套数据扁平化列存编码模型）级别、四级下推与延迟物化、Sans-IO 异步读取与写入内存控制 | [第 5 章](../study-guide/05-parquet-reader-writer-and-encoding.md) |
 | **第 4 章** | [04-ipc-and-arrow-flight.md](./04-ipc-and-arrow-flight.md) | 跨边界零反序列化传输：C Data Interface（Spark Comet/PyArrow）、Arrow IPC (`mmap`/FlatBuffers) 与 Arrow Flight 并行 RPC | [第 4 章](../study-guide/04-arrow-ipc-flight-and-c-data-interface.md) |
-| **第 5 章** | [05-rust-ownership-and-ecosystem-tradeoffs.md](./05-rust-ownership-and-ecosystem-tradeoffs.md) | Rust 下的内存安全边界与架构权衡：Sealed Trait、三级校验、`Arc<dyn Allocation>`、`force_validate` 与三大生态横评 | [第 6 章](../study-guide/06-memory-safety-ffi-and-engineering-lessons.md) |
+| **第 5 章** | [05-rust-ownership-and-ecosystem-tradeoffs.md](./05-rust-ownership-and-ecosystem-tradeoffs.md) | Rust 下的内存安全边界与架构权衡：Sealed Trait（封闭特征，禁止外部实现以守住安全契约）、三级校验、`Arc<dyn Allocation>`、`force_validate` 与三大生态横评 | [第 6 章](../study-guide/06-memory-safety-ffi-and-engineering-lessons.md) |
 | **第 6 章** | [06-production-tuning-pitfalls-and-faq.md](./06-production-tuning-pitfalls-and-faq.md) | 生产调优、排障手册与深度 FAQ：容量 sizing 公式、核心配置调优矩阵、六大生产踩坑排障实录与十大架构/面试级 FAQ | `parquet` / `arrow-flight` 配置源码 |
 | **附录** | [glossary.md](./glossary.md) | 核心术语表：按五大技术域分类的 40+ 高频 Arrow/Parquet/SIMD/Rust 术语，附通俗解释、数值直觉与章节指引 | [源码术语表](../study-guide/glossary.md) |
 
@@ -90,7 +92,7 @@
 ## 阅读建议
 
 - **首次系统学习**：建议按 **第 0 章 → 第 6 章** 顺序通读，每一章都遵循“零门槛硬件/系统前置知识 → 历史痛点与竞品对比 → 字节级机制与架构权衡 → 端到端走查 → 适用边界”的递进结构，前后呼应。
-- **一线排障与调优**：如果你正在线上排查 OOM、Parquet 体积膨胀、Flight 背压或 `StringView` 内存滞留，可直接翻至 **第 6 章** 查阅配置调优矩阵与排障实录。
+- **一线排障与调优**：如果你正在线上排查 OOM（Out of Memory，内存溢出崩溃）、Parquet 体积膨胀、Flight 背压或 `StringView` 内存滞留，可直接翻至 **第 6 章** 查阅配置调优矩阵与排障实录。
 - **面试与架构评审**：建议重点精读每章的对比表格、端到端走查，以及 **第 6 章的十大深度 FAQ** 与 **附录术语表**。
 
 
@@ -100,7 +102,7 @@
 
 ## 第 0 章：为什么需要 Apache Arrow——大数据生态的序列化税与统一内存列式标准
 
-如果你曾经维护过一条真实的大数据或 AI 数据流水线，大概率见过这样一种令人困惑的现象：集群里上百台服务器的 CPU 利用率常年飙在 80% 以上，业务方却抱怨查询慢、特征生成慢、模型喂数跟不上 GPU。当你拉出火焰图（Flame Graph）准备优化核心算法时，却惊愕地发现——排在最顶层、吃掉大半 CPU 时间的，根本不是聚合、排序或模型计算，而是密密麻麻的 `parseFloat`、`utf8Decode`、`pickle.loads`、`ResultSet.next` 和 `malloc/free`。
+如果你曾经维护过一条真实的大数据或 AI 数据流水线，大概率见过这样一种令人困惑的现象：集群里上百台服务器的 CPU 利用率常年飙在 80% 以上，业务方却抱怨查询慢、特征生成慢、模型喂数跟不上 GPU（图形处理器）。当你拉出火焰图（Flame Graph）准备优化核心算法时，却惊愕地发现——排在最顶层、吃掉大半 CPU 时间的，根本不是聚合、排序或模型计算，而是密密麻麻的 `parseFloat`、`utf8Decode`、`pickle.loads`、`ResultSet.next` 和 `malloc/free`（C 语言动态内存分配与释放）。
 
 换句话说，**在早期跨系统大数据流水线中（Apache Arrow 社区基准报告的经典观测），昂贵的计算集群常把 70% 到 80% 的算力浪费在“把同一份数据反复拆箱、翻译、再装箱”上**。
 
@@ -112,11 +114,11 @@ Apache Arrow 的诞生，就是为了从根源上终结这场持续了二十年�
 
 ## 1. 前置背景知识：三笔必须算清的硬件账
 
-要真正理解 Arrow 的设计动机，不需要背诵晦涩的论文术语，只需要先看清现代计算机的三个物理事实：内存的一维本质、CPU 缓存行（Cache Line）的搬运规则，以及跨系统交换时的序列化税（SerDe Tax）。
+要真正理解 Arrow 的设计动机，不需要背诵晦涩的论文术语，只需要先看清现代计算机的三个物理事实：内存的一维本质、CPU 缓存行（Cache Line）的搬运规则，以及跨系统交换时的序列化税（SerDe Tax，其中 SerDe 即 Serialization/Deserialization，序列化与反序列化）。
 
 ### 1.1 内存是一条一维长廊：行存 vs 列存
 
-在业务视角里，数据库表或 DataFrame 是二维的——有行（Record），也有列（Column）。但对于物理内存（DRAM）来说，根本不存在“二维表格”这回事，内存只是一条从地址 `0` 一直延伸到 `N` 的一维字节长廊。
+在业务视角里，数据库表或 DataFrame（数据科学中常用的内存二维表抽象）是二维的——有行（Record），也有列（Column）。但对于物理主内存（DRAM，动态随机存取存储器）来说，根本不存在“二维表格”这回事，内存只是一条从地址 `0` 一直延伸到 `N` 的一维字节长廊。
 
 假设我们有一张电商订单表，每条记录包含 4 个定长字段，共占 32 字节：
 - `order_id`：8 字节整数（`Int64`）
@@ -183,26 +185,26 @@ SELECT SUM(amount) FROM orders;
 1. 数据最初躺在关系型数据库（PostgreSQL / MySQL）或数仓（Snowflake / ClickHouse）里；
 2. 调度任务用 Java/Scala 写的 Apache Spark 把它拉出来做清洗和关联；
 3. 清洗完的结果交给 Python 里的 Pandas / Polars 做特征工程；
-4. 最后喂给 C++/CUDA 驱动的 PyTorch 做训练，或推给前端 BI 工具展示。
+4. 最后喂给 C++/CUDA（NVIDIA 的 GPU 并行计算平台）驱动的 PyTorch 做训练，或推给前端 BI（Business Intelligence，商业智能报表）工具展示。
 
 问题在于，**Java、Python、C++、Rust 在内存里表达“一张表”的方式天差地别**：
-- JVM 里的对象带着 12~16 字节的对象头（Mark Word + Klass Pointer），字符串在堆里是独立的 `char[]`/`byte[]` 对象；
+- JVM（Java 虚拟机）里的对象带着 12~16 字节的对象头（Mark Word + Klass Pointer），字符串在堆里是独立的 `char[]`/`byte[]` 对象；
 - Python 里的每个 `int`、`float`、`str` 都是带引用计数 `ob_refcnt` 和类型指针 `ob_type` 的 `PyObject`（单个小整数就要占 28 字节！）；
 - C++ 和 Rust 则各有各的 `std::vector`、`Vec` 和结构体对齐规则。
 
 因为内存格式互不相通，每当数据要从系统 A 交给系统 B 时，必须经历一套痛苦的“翻译仪式”：
-1. **序列化（Serialization）**：系统 A 遍历自己的内存对象，按某种线协议（CSV、JSON、Protobuf、JDBC 行协议、Python Pickle）逐行逐字段编码成一串字节流；
-2. **拷贝传输**：把这串字节流写入 Socket、管道或临时文件，经过操作系统内核缓冲区转发给系统 B；
+1. **序列化（Serialization）**：系统 A 遍历自己的内存对象，按某种线协议（CSV、JSON、Protobuf、JDBC 数据库连接行协议、Python Pickle 对象序列化格式）逐行逐字段编码成一串字节流；
+2. **拷贝传输**：把这串字节流写入 Socket（网络套接字）、管道或临时文件，经过操作系统内核缓冲区转发给系统 B；
 3. **反序列化（Deserialization）**：系统 B 收到字节流后，逐字节解析、做类型校验、向自己的堆分配器申请数百万个小对象，再把字段一个个填进去。
 
-这一来一回消耗的巨额 CPU、内存带宽和垃圾回收（GC）停顿，就是大数据领域臭名昭著的 **序列化税（SerDe Tax）**。
+这一来一回消耗的巨额 CPU、内存带宽和垃圾回收（GC，Garbage Collection，运行时自动回收废弃内存的停顿开销），就是大数据领域臭名昭著的 **序列化税（SerDe Tax）**。
 
 让我们估算一个具体数字：把 1000 万行、10 列（约 800 MB 原始数值）的数据通过 JSON 从 Java 传给 Python：
-- JSON 文本化后体积膨胀到 **2.5~4 GB**（数字转十进制 ASCII 字符、重复的字段名 key、引号和逗号）；
+- JSON 文本化后体积膨胀到 **2.5~4 GB**（数字转十进制 ASCII 英文字符、重复的字段名 key、引号和逗号）；
 - 即使单核 JSON 解析器能跑到 300 MB/s，单核反序列化就需要 **10 秒以上**；
 - 在 Python 侧构造 1 亿个 `PyObject` 字段对象，堆内存峰值直接飙升到 **8~12 GB**，顺带触发数秒 GC 停顿。
 
-而如果两边内存格式本身就一模一样呢？传 800 MB 数据在同进程跨语言零拷贝指针交接下耗时 **不到 1 毫秒**（即便做一次纯内存 `memcpy` 也仅约 40 到 80 毫秒），跨万兆网卡直传原始字节也只需不到 1 秒，且接收端 **免除逐字段解析与海量小对象分配**。
+而如果两边内存格式本身就一模一样呢？传 800 MB 数据在同进程跨语言零拷贝指针交接下耗时 **不到 1 毫秒**（即便做一次纯内存 `memcpy` 连续字节拷贝也仅约 40 到 80 毫秒），跨万兆网卡直传原始字节也只需不到 1 秒，且接收端 **免除逐字段解析与海量小对象分配**。
 
 ---
 
@@ -213,7 +215,7 @@ SELECT SUM(amount) FROM orders;
 - **Apache Spark**：在 JVM 里为了绕开 GC，自己用 `sun.misc.Unsafe` 实现了堆外行式二进制布局 `UnsafeRow`；
 - **Apache Hive**：早期依赖 `LazySimpleSerDe` 与行式 Java 对象数组，后期才引入私有的 `VectorizedRowBatch`；
 - **Presto / Trino**：在 JVM 里设计了自有的列式接口 `Block` 和 `Page`；
-- **Python Pandas**：底层是一套历史包袱沉重的 `BlockManager`，数值列用 NumPy `ndarray`（却没有原生整数 NULL 语义，只好把含空值的整数列强转成 `float64` 用 `NaN` 凑合），字符串列则退化成装满 `PyObject*` 指针的 `object` 数组；
+- **Python Pandas**：底层是一套历史包袱沉重的 `BlockManager`，数值列用 NumPy（Python 数值计算基础库）`ndarray`（却没有原生整数 NULL 语义，只好把含空值的整数列强转成 `float64` 用 `NaN` 即 Not a Number 非数字标记凑合），字符串列则退化成装满 `PyObject*` 指针的 `object` 数组；
 - **ClickHouse / DuckDB / PostgreSQL**：各自维护着高度特化的 C++/C 内部列块或行页结构。
 
 这种各自为政的局面直接导致了 **N × (N - 1) 转换器爆炸问题**：
@@ -228,12 +230,14 @@ SELECT SUM(amount) FROM orders;
   [Presto / Trino] <--- 自定义二进制行协议 ---> [ClickHouse / C++]
 ```
 
+> **图注（首次出现术语速览）**：**Thrift / Avro** 是大数据早期常用的跨语言行式二进制序列化协议。
+
 当时业界尝试过两种缓解办法，但都治标不治本：
 
 1. **引入通用线协议（Protobuf / Avro / Thrift）**：
-   这确实把转换器数量从 `O(N²)` 降到了 `O(N)`（大家都只和 Protobuf 互转），**但序列化税本身一分没少**。Protobuf 是典型的行式变长编码（Varint + Field Tag），传输 1000 万行表格时，发送端依然要逐行逐字段编码，接收端依然要逐字段解码并重新 `malloc` 出内存对象。它天生是为微服务间传递几 KB 的 RPC 结构体设计的，不是为传输几 GB 的分析数据集设计的。
-2. **用磁盘列式文件（Parquet / ORC）当临时中转站**：
-   不少团队为了在 Spark 和 Python 之间传数据，干脆让 Spark 先把中间结果写成 Parquet 落盘到 HDFS/S3，Python 再把 Parquet 读回来。虽然省掉了文本解析，但数据白白经历了“列式压缩 → 磁盘/网络落盘 → 磁盘/网络读回 → 解压解码”的昂贵循环，延迟依然以秒甚至分钟计。
+   这确实把转换器数量从 `O(N²)` 降到了 `O(N)`（大家都只和 Protobuf 互转），**但序列化税本身一分没少**。Protobuf 是典型的行式变长编码（Varint 变长整数编码 + Field Tag 字段编号），传输 1000 万行表格时，发送端依然要逐行逐字段编码，接收端依然要逐字段解码并重新 `malloc` 出内存对象。它天生是为微服务间传递几 KB 的 RPC 结构体设计的，不是为传输几 GB 的分析数据集设计的。
+2. **用磁盘列式文件（Parquet / ORC，后者是 Hadoop 生态另一种主流列式磁盘格式）当临时中转站**：
+   不少团队为了在 Spark 和 Python 之间传数据，干脆让 Spark 先把中间结果写成 Parquet 落盘到 HDFS（Hadoop 分布式文件系统）/S3，Python 再把 Parquet 读回来。虽然省掉了文本解析，但数据白白经历了“列式压缩 → 磁盘/网络落盘 → 磁盘/网络读回 → 解压解码”的昂贵循环，延迟依然以秒甚至分钟计。
 
 当时 Pandas 作者 Wes McKinney 与 Apache Drill / Dremio 核心团队共同意识到一个本质问题：**之所以大家总在交序列化税，不是因为缺少更好的“传输格式”，而是因为缺少一套所有系统在内存里共同遵守的“计算格式”。**
 
@@ -263,7 +267,7 @@ Apache Arrow 提出的解法看似激进，实则直击要害：**不再发明�
 传统编程语言的数据结构充满指向堆内存随机角落的指针（如 `String` 里的 `*const u8`）。指针一旦离开当前进程的虚拟地址空间就彻底作废，所以必须序列化。
 
 Arrow 彻底消灭了数据内部的绝对内存指针：所有列数据都被展平为屈指可数的几块连续字节缓冲区（`Buffer`），变长数据（如字符串、嵌套列表）全部改用 **相对偏移量（Offset）** 来索引。因为没有任何进程私有的绝对地址，一份数据在 Rust 内存里怎么排布，在 C++、Java、Python 内存里就一字不差：
-- **同进程跨语言**（如 Python 调 Rust，或 Spark JVM 经 JNI 调 Rust）：直接通过 C Data Interface 传递缓冲区起始指针与释放回调；
+- **同进程跨语言**（如 Python 调 Rust，或 Spark JVM 经 JNI 即 Java 本地接口调 Rust）：直接通过 C Data Interface 传递缓冲区起始指针与释放回调；
 - **跨进程共享**：通过共享内存或文件 `mmap` 配合 Arrow IPC 相对偏移量，接收进程直接映射读取，无需反序列化。
 
 ### 铁律二：面向现代 CPU 硬件对齐与向量化
@@ -272,7 +276,7 @@ Arrow 规范强制要求 IPC 缓冲区按 **8 字节** 对齐，并 **强烈推�
 
 这让硬件的三大加速器同时全速运转：
 - **硬件预取器（Hardware Prefetcher）**：连续递增的内存访问模式被精准预测，提前把后续缓存行拉入 L1/L2；
-- **SIMD 向量单元**：256 位 AVX2 或 512 位 AVX-512 寄存器可以直接从对齐地址整块加载 8~16 个数值并行运算；
+- **SIMD 向量单元**：256 位 AVX2 或 512 位 AVX-512（x86 架构的两代宽向量指令集）寄存器可以直接从对齐地址整块加载 8~16 个数值并行运算；
 - **无分支空值处理**：数据运算与空值位图按位与（Bitwise AND）解耦，消灭热循环里的 `if (is_null)` 分支预测失败。
 
 ### 铁律三：只读不可变（Immutable by Design）
@@ -280,14 +284,14 @@ Arrow 规范强制要求 IPC 缓冲区按 **8 字节** 对齐，并 **强烈推�
 Arrow 数组一旦构建完成，底层字节就 **严禁原地修改**。
 
 很多习惯了可修改数组（如 `Vec::push` 或原地 `arr[i] = x`）的工程师初看会觉得别扭，但“不可变”恰恰是高并发零拷贝架构的定海神针：
-- **零拷贝切片**：切出第 1000 到 5000 行，数据缓冲区只需把底层内存块的引用计数加 1 并调整起点和长度（严格 O(1)），完全不拷贝业务字节（若含空值位图，仅需按 64 位块做轻量 `popcnt` 重新统计空值数）；
+- **零拷贝切片**：切出第 1000 到 5000 行，数据缓冲区只需把底层内存块的引用计数加 1 并调整起点和长度（严格 O(1)），完全不拷贝业务字节（若含空值位图，仅需按 64 位块做轻量 `popcnt`——单指令统计二进制位 `1` 的个数——重新统计空值数）；
 - **无锁多线程共享**：同一份 `RecordBatch` 可以同时分发给 16 个工作线程并发扫描、聚合、落盘，不需要加任何互斥锁（Mutex），也绝无数据竞争（Data Race）；
-- **一次校验、终身信任**：在数据入口（如解析 IPC 或导入 FFI）完成一次完整性校验后，因为数据永不变更，后续所有计算内核都可以放心走无边界检查的极速路径。
+- **一次校验、终身信任**：在数据入口（如解析 IPC 或导入 FFI，即外部函数接口 Foreign Function Interface）完成一次完整性校验后，因为数据永不变更，后续所有计算内核都可以放心走无边界检查的极速路径。
 
 ### 铁律四：以空间换时间，与磁盘格式各司其职
 
 数据格式设计中存在一个无法同时拉满的“速度—体积”权衡：
-- 追求极致的磁盘/网络体积，就必须使用变长编码（Varint、RLE、Delta）和重型通用压缩（Zstd、Gzip），但这会破坏 **O(1) 随机访问** 能力——想知道第 5000 个元素的值，必须从头解压解码前面 4999 个元素；
+- 追求极致的磁盘/网络体积，就必须使用变长编码（Varint、RLE 游程编码、Delta 差分编码）和重型通用压缩（Zstd、Gzip 等无损压缩算法），但这会破坏 **O(1) 随机访问** 能力——想知道第 5000 个元素的值，必须从头解压解码前面 4999 个元素；
 - 追求极致的内存计算速度，就必须把定长数值按等宽（4 字节或 8 字节）对齐展开，牺牲一部分内存空间来换取 O(1) 寻址与零解析 SIMD 计算。
 
 下表清晰展示了现代数据栈中五类主流格式的精准分工：
@@ -299,17 +303,17 @@ Arrow 数组一旦构建完成，底层字节就 **严禁原地修改**。
 | **计算前解析开销** | 极高（文本词法/数值解析） | 高（逐字段 Varint 解码） | 中高（需解压 + 列式解码） | **几乎为零**（直接进 CPU 算） |
 | **O(1) 随机索引** | 不支持 | 不支持 | 不支持（需解压整页） | **原生支持** |
 | **CPU 缓存与 SIMD** | 极差 | 较差 | 磁盘态不可直接算 | **极佳（逼近内存带宽上限）** |
-| **典型存储体积** | 极大（膨胀 3～5 倍） | 中等 | **极小**（压缩率常达 5～10×） | 中等（为速度换空间；IPC 亦可选 LZ4/ZSTD 压缩） |
+| **典型存储体积** | 极大（膨胀 3～5 倍） | 中等 | **极小**（压缩率常达 5～10×） | 中等（为速度换空间；IPC 亦可选 LZ4 极速压缩 / ZSTD 高压缩比） |
 
-因此，现代云原生数据架构形成了一个高度默契的黄金搭档：**磁盘和对象存储（S3/GCS）上永远存 Parquet，读进内存变成 Arrow 算，跨进程/跨语言用 Arrow IPC / C Data Interface / Flight 零拷贝流转，算完结果再压缩写回 Parquet。**
+因此，现代云原生数据架构形成了一个高度默契的黄金搭档：**磁盘和对象存储（S3/GCS，即 AWS 与 Google Cloud 对象存储）上永远存 Parquet，读进内存变成 Arrow 算，跨进程/跨语言用 Arrow IPC / C Data Interface / Flight 零拷贝流转，算完结果再压缩写回 Parquet。**
 
 ---
 
 ## 4. `arrow-rs` 全景图：从生态位置到 Workspace 分层架构
 
-2016 年 Arrow 规范发布后，社区最早成熟的实现是 C++ 版的 `arrow-cpp`（同时也是 Python `pyarrow` 的底层引擎）。但随着云原生与 Rust 生态的崛起，纯 Rust 实现的 **`apache/arrow-rs`**（本书基于 `60.2.0` 发布版本，Rust Edition 2024，最低支持 Rust 版本 MSRV 1.88）凭借“媲美 C++ 的原生性能 + 编译期内存安全 + Cargo 一键静态构建”的巨大优势，迅速成为新一代数据基础设施的首选底座。
+2016 年 Arrow 规范发布后，社区最早成熟的实现是 C++ 版的 `arrow-cpp`（同时也是 Python `pyarrow` 的底层引擎）。但随着云原生与 Rust 生态的崛起，纯 Rust 实现的 **`apache/arrow-rs`**（本书基于 `60.2.0` 发布版本，Rust Edition 2024，最低支持 Rust 版本 MSRV 1.88）凭借“媲美 C++ 的原生性能 + 编译期内存安全 + Cargo（Rust 官方构建与包管理工具）一键静态构建”的巨大优势，迅速成为新一代数据基础设施的首选底座。
 
-如果你打开 `apache/arrow-rs` 的根目录 `Cargo.toml`，会看到它并不是一个臃肿的单体大库，而是被精心拆分成了 **二十余个职责正交的细粒度 crate**（含测试与派生包共 28 个 workspace 成员）。理解这张分层全景图，你就掌握了整本书的知识地图：
+如果你打开 `apache/arrow-rs` 的根目录 `Cargo.toml`，会看到它并不是一个臃肿的单体大库，而是被精心拆分成了 **二十余个职责正交的细粒度 crate**（含测试与派生包共 28 个 workspace 工作空间成员）。理解这张分层全景图，你就掌握了整本书的知识地图：
 
 ```text
 +--------------------------------------------------------------------+
@@ -343,7 +347,7 @@ Arrow 数组一旦构建完成，底层字节就 **严禁原地修改**。
    - 提供算术、聚合、比较、过滤（`filter`）、采样（`take`）、多路交错（`interleave`）、排序（`lexsort`）与类型转换等原子算子。
 4. **存储与通信层（`parquet`、`arrow-ipc`、`arrow-flight`）**：
    - `parquet` 是工业级同步/异步 Parquet 引擎，内置列式编码、谓词下推支撑与延迟物化（详见第 3 章）以及无 I/O 状态机（Sans-IO）异步对象存储流；
-   - `arrow-ipc` 实现 FlatBuffers（零解析元数据格式）+ 对齐字节体的零拷贝流式与文件格式（Feather V2）；
+   - `arrow-ipc` 实现 FlatBuffers（零解析元数据格式）+ 对齐字节体的零拷贝流式与文件格式（又称 Feather V2，数据科学领域广泛使用的本地磁盘交换格式）；
    - `arrow-flight` 基于 Rust 异步 gRPC 框架 `tonic` 实现高吞吐分布式列式传输。
 
 这种“乐高积木”式的解耦带来了惊人的生态复利：**Apache DataFusion**（SQL 查询引擎）、**Apache DataFusion Comet** 与 **Apache Auron (incubating)**（Spark 原生 Rust 向量化加速插件）、**InfluxDB 3.0**、**GreptimeDB**、**OpenObserve** 以及 **Lance**（AI 多模态向量/湖仓格式），全部直接站在 `arrow-rs` 这套底座之上，彼此之间天然零拷贝互通。
@@ -365,7 +369,7 @@ LIMIT 10;
 
 假设 `orders` 表存放在 S3 上，是一个 20 GB、包含 50 列、1 亿行的 Parquet 文件：
 
-1. **尾部元数据读取与行组裁剪（`parquet` + 查询引擎）**：异步读取器 `ParquetRecordBatchStream` 从文件末尾读取 Footer（若未配置预取提示，通常先读末尾 8 字节再读 Footer，共 2 次极小 HTTP Range 请求；配置预取提示后可合并为 1 次）。随后由上层查询引擎（如 DataFusion 的 `PruningPredicate`）评估每个 RowGroup 的 `Min/Max` 统计信息，并通过 `with_row_groups(...)` 指示读取器直接跳过 2026 年之前的 80% 行组，剩余待读数据缩减到 4 GB。
+1. **尾部元数据读取与行组裁剪（`parquet` + 查询引擎）**：异步读取器 `ParquetRecordBatchStream` 从文件末尾读取 Footer（文件页脚元数据索引；若未配置预取提示，通常先读末尾 8 字节再读 Footer，共 2 次极小 HTTP Range 分段拉取请求；配置预取提示后可合并为 1 次）。随后由上层查询引擎（如 DataFusion 的 `PruningPredicate`）评估每个 RowGroup（Parquet 行组，水平切分的数据块）的 `Min/Max` 统计信息，并通过 `with_row_groups(...)` 指示读取器直接跳过 2026 年之前的 80% 行组，剩余待读数据缩减到 4 GB。
 2. **列裁剪与延迟物化（`parquet` + `RowSelection`）**：查询只用到了 50 列中的 3 列（`order_date`、`amount`、`city`），其余 47 列一字节都不下载。读取器先拉取 `order_date` 和 `amount` 列块，通过 `RowFilter` 计算出紧凑的行选择计划 `RowSelection`，再只针对命中的 2% 行去拉取并解码 `city` 列，按 DataFusion 默认的 8192 行/批（`parquet` crate 自身默认 `1024` 行/批）产出 Arrow `RecordBatch`（通过 `ArrowReaderOptions::with_schema` 提示，DataFusion 可将 `city` 直接解码为 `StringViewArray` 或保留 `DictionaryArray`）。
 3. **向量化分组聚合与 Top-K（`arrow-arith` / `arrow-row` / 查询引擎）**：每个 `RecordBatch` 的活跃工作集舒适驻留在 CPU L2 缓存中。引擎借助 `arrow-row` 将分组键 `city` 编码为紧凑哈希键，在哈希表累加器中批量累加 `amount`，最后通过 DataFusion 的堆式 Top-K 算子（或 `arrow-ord` 的带 `limit` 局部排序）选出前 10 名。
 4. **跨语言 / 跨网络输出（`arrow-flight` / C Data Interface）**：
@@ -381,21 +385,21 @@ LIMIT 10;
 坦诚地评估一项技术的适用边界，比盲目吹捧更重要。
 
 ### Arrow 大杀四方的场景
-- **分析型查询（OLAP）与数据湖仓**：扫描百万到百亿行、只访问宽表中的少数列、包含大量过滤、聚合、排序与连接操作。
-- **跨语言 ETL 与 AI 数据流水线**：社区与厂商基准显示，PySpark 启用 Arrow 加速 Pandas UDF 后，JVM 与 Python 之间的吞吐常见 **10× 到 100×** 的跃升；HuggingFace Datasets、Lance 等 AI 数据加载器利用 Arrow IPC + `mmap` 在多进程 Worker 间高效共享大规模训练集。
-- **高吞吐数仓导出**：在公开厂商基准中，用 Arrow Flight / Flight SQL 替代传统 JDBC/ODBC 拉取千万行结果集，端到端耗时通常缩短 **10× 到 50×**。
+- **分析型查询（OLAP，联机分析处理）与数据湖仓**：扫描百万到百亿行、只访问宽表中的少数列、包含大量过滤、聚合、排序与连接操作。
+- **跨语言 ETL（数据抽取、转换与加载）与 AI 数据流水线**：社区与厂商基准显示，PySpark 启用 Arrow 加速 Pandas UDF（用户自定义函数）后，JVM 与 Python 之间的吞吐常见 **10× 到 100×** 的跃升；HuggingFace Datasets、Lance 等 AI 数据加载器利用 Arrow IPC + `mmap` 在多进程 Worker 间高效共享大规模训练集。
+- **高吞吐数仓导出**：在公开厂商基准中，用 Arrow Flight / Flight SQL（基于 Arrow Flight 的标准 SQL 访问协议）替代传统 JDBC/ODBC（开放数据库连接标准）拉取千万行结果集，端到端耗时通常缩短 **10× 到 50×**。
 
 ### Arrow 并不适合的场景（反模式）
-- **高频单行点查与原地更新（OLTP）**：如果你的业务是电商下单、银行转账、账户余额扣减，每次只改 1 行记录的 1 个字段，行存数据库（PostgreSQL / MySQL）才是绝对王者。在不可变的列式 Arrow 布局中更新单行，意味着重写整批数据的对应列，代价极高。
+- **高频单行点查与原地更新（OLTP，联机事务处理）**：如果你的业务是电商下单、银行转账、账户余额扣减，每次只改 1 行记录的 1 个字段，行存数据库（PostgreSQL / MySQL）才是绝对王者。在不可变的列式 Arrow 布局中更新单行，意味着重写整批数据的对应列，代价极高。
 - **极小批次的逐条微服务消息**：Arrow 的 Schema、偏移量数组、64 字节对齐填充和空值位图都存在固定元数据开销。如果每条消息只有 1～10 行，用 Arrow 反而比 Protobuf 或普通 Rust 结构体更慢、更占空间。**Arrow 的吞吐甜蜜点通常是每个 `RecordBatch` 包含数千行（例如 4096～8192 行）**。
-- **每行字段完全不同的极端半结构化文档**：Arrow 要求预先确定静态 `Schema`。如果每条记录的字段名和嵌套结构都千差万别，强行展平为列式会造成海量稀疏空列，此时 JSON/BSON 或专用的半结构化二进制编码（如 `parquet-variant`）更为合适。
+- **每行字段完全不同的极端半结构化文档**：Arrow 要求预先确定静态 `Schema`。如果每条记录的字段名和嵌套结构都千差万别，强行展平为列式会造成海量稀疏空列，此时 JSON/BSON（二进制类 JSON 格式）或专用的半结构化二进制编码（如 `parquet-variant`）更为合适。
 
 ---
 
 ## 延伸阅读：对应源码入口
 
 如果你希望对照真实代码进一步验证本章提到的 Workspace 分层与核心抽象，可以从以下入口入手：
-- Workspace 成员与版本配置：`Cargo.toml`（根目录，定义全部 28 个成员 crate 及统一 Lint 规范）
+- Workspace 成员与版本配置：`Cargo.toml`（根目录，定义全部 28 个成员 crate 及统一 Lint 静态代码检查规范）
 - 顶层聚合门面：`arrow/src/lib.rs`（展示各子 crate 如何通过 Cargo features 统一重导出）
 
 
@@ -425,9 +429,9 @@ LIMIT 10;
 把主内存想象成一排等宽的储物柜，每个柜子正好 **64 字节**（一个 CPU Cache Line）。CPU 每次从内存取数，必须按柜子编号整格打开。
 
 - 如果一个 8 字节的 `i64` 存放在地址 `64`（恰好是 8 和 64 的倍数），它完整落在第 1 号柜子里，CPU 开一次柜门就拿到手；
-- 如果这个 `i64` 不巧存放在地址 `60..68`，它就横跨了 0 号和 1 号两个柜子——CPU 被迫开两次柜门、拉取 128 字节再把两半拼起来（称为 **Cache Line Split 惩罚**）。在严格要求对齐的 SIMD 指令（如 x86 `movaps` 会触发 `#GP`/`SIGSEGV`）或老式 RISC 架构（如 SPARC 触发 `SIGBUS`）上，未对齐访问甚至会直接让进程崩溃。
+- 如果这个 `i64` 不巧存放在地址 `60..68`，它就横跨了 0 号和 1 号两个柜子——CPU 被迫开两次柜门、拉取 128 字节再把两半拼起来（称为 **Cache Line Split 惩罚**）。在严格要求对齐的 SIMD 指令（如 x86 `movaps` 会触发 `#GP` 保护异常 / `SIGSEGV` 段错误）或老式 RISC（精简指令集）架构（如 SPARC 触发 `SIGBUS` 总线错误信号）上，未对齐访问甚至会直接让进程崩溃。
 
-更进一步，在多核并发 **写入** 场景下（如多个线程并行构建各自的 `MutableBuffer`），如果两个线程高频写入的数据恰好挤在同一个缓存行里，就会触发缓存一致性协议（MESI）反复失效，称为 **伪共享（False Sharing）**（注意：冻结后的只读不可变 `Buffer` 不存在伪共享问题）。因此，把每块数据缓冲区的起始地址和容量按缓存行边界对齐，是高性能内存格式的头等铁律。
+更进一步，在多核并发 **写入** 场景下（如多个线程并行构建各自的 `MutableBuffer`），如果两个线程高频写入的数据恰好挤在同一个缓存行里，就会触发多核缓存一致性协议（MESI，用 Modified/Exclusive/Shared/Invalid 四态同步各核缓存）反复失效，称为 **伪共享（False Sharing）**（注意：冻结后的只读不可变 `Buffer` 不存在伪共享问题）。因此，把每块数据缓冲区的起始地址和容量按缓存行边界对齐，是高性能内存格式的头等铁律。
 
 ### 1.2 位图（Bitmap）：用 1 个比特表达真假
 
@@ -466,7 +470,7 @@ LIMIT 10;
 ```
 
 这种布局在分析场景下存在三大硬伤：
-1. **指针追踪（Pointer Chasing）**：每读一个字符串，CPU 都要先读主数组里的指针，再跳去堆内存某个随机角落。硬件预取器完全失效，每次跳转大概率触发 L3 Cache Miss（浪费 ~80 纳秒）。
+1. **指针追踪（Pointer Chasing）**：每读一个字符串，CPU 都要先读主数组里的指针，再跳去堆内存某个随机角落。硬件预取器完全失效，每次跳转大概率触发 L3 Cache Miss（末级缓存未命中，被迫回退读主存，浪费 ~80 纳秒）。
 2. **分配器与 GC 风暴**：100 万个字符串意味着 100 万次独立 `malloc`/`free`；在 Java/Python 里，垃圾回收器标记这 100 万个对象引用能把停顿时间拉到秒级。
 3. **跨进程彻底失效**：主数组里装的全是当前进程的虚拟内存绝对地址，发给另一个进程全是野指针，只能被迫逐个序列化。
 
@@ -478,8 +482,8 @@ LIMIT 10;
 
 ### 3.1 架构感知的内存对齐：`ALIGNMENT` 与 64 字节容量取整
 
-Apache Arrow 规范强制要求 IPC 缓冲区满足 **8 字节** 对齐，并 **强烈推荐按 64 字节边界对齐与填充**（默认采用小端字节序 Little-Endian，`arrow-rs` 同样面向小端序主机运行）。而 `arrow-buffer` 在 `alloc/alignment.rs` 中针对 **由 `MutableBuffer` 自行分配的内存**，借鉴 Intel TBB 的缓存感知策略，按目标 CPU 架构静态选择起始对齐常量 `ALIGNMENT`：
-- 在 `aarch64`（AWS Graviton / Apple Silicon）、`x86`、`riscv64`、`wasm32` 上：`ALIGNMENT = 64` 字节（`1 << 6`）；
+Apache Arrow 规范强制要求 IPC 缓冲区满足 **8 字节** 对齐，并 **强烈推荐按 64 字节边界对齐与填充**（默认采用小端字节序 Little-Endian，即低位字节存于低地址，`arrow-rs` 同样面向小端序主机运行）。而 `arrow-buffer` 在 `alloc/alignment.rs` 中针对 **由 `MutableBuffer` 自行分配的内存**，借鉴 Intel TBB（Threading Building Blocks 并行库）的缓存感知策略，按目标 CPU 架构静态选择起始对齐常量 `ALIGNMENT`：
+- 在 `aarch64`（64 位 ARM，如 AWS Graviton / Apple Silicon）、`x86`、`riscv64`、`wasm32`（32 位 WebAssembly）上：`ALIGNMENT = 64` 字节（`1 << 6`）；
 - 在 **`x86_64`** 上：`ALIGNMENT = 128` 字节（`1 << 7`）；
 - 少数其他架构（如 32 位 `arm`/`mips` 为 32 字节，`s390x` 为 256 字节）另有对应值。
 
@@ -516,10 +520,10 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 **细节一：为什么 `Buffer` 存裸指针 `ptr: *const u8`，而不是字节偏移 `offset: usize`？**
 从逻辑上看，存 `offset` 似乎更“安全”、更符合 Rust 习惯，每次访问只需 `self.data.as_ptr().add(self.offset)`。但 `arrow-rs` 的作者在注释中直言不讳：如果在切片访问热路径里每次都要做 `base_ptr + offset` 加法，**LLVM 编译器往往无法证明地址的单调连续性，进而放弃自动向量化（Auto-Vectorization）！**
-改为在切片那一刻一次性算好 `ptr = self.ptr.add(offset)` 存下来之后，热循环里拿到的就是纯粹的裸指针切片 `&[u8]`，LLVM 可以毫无障碍地生成 AVX2/NEON 指令。
+改为在切片那一刻一次性算好 `ptr = self.ptr.add(offset)` 存下来之后，热循环里拿到的就是纯粹的裸指针切片 `&[u8]`，LLVM 可以毫无障碍地生成 AVX2 或 ARM NEON（ARM 架构的 128 位 SIMD 向量指令集）指令。
 
 **细节二：`Deallocation::Custom(Arc<dyn Allocation>, usize)` 如何接管万物？**
-`Allocation` 是一个自动覆盖所有 `Send + Sync + RefUnwindSafe` 类型的标记 trait（blanket impl）。这意味着任何实现了 `Drop` 的外部资源管理器——无论是封装 `memmap2::Mmap` 的文件映射句柄、网络层收到的 `bytes::Bytes`、还是跨语言传来的 `FFI_ArrowArray`——都可以直接塞进 `Arc<dyn Allocation>`，通过 `unsafe fn Buffer::from_custom_allocation(ptr, len, owner)` 零拷贝包装成原生 `Buffer`（调用方需保证指针在 `owner` 存活期间有效且内容不可变）。
+`Allocation` 是一个自动覆盖所有 `Send + Sync + RefUnwindSafe`（Rust 的并发安全与异常展开安全标记，分别表示可跨线程转移、可跨线程共享引用、可在 panic 展开时安全借用）类型的标记 trait（blanket impl，泛化自动实现）。这意味着任何实现了 `Drop` 的外部资源管理器——无论是封装 `memmap2::Mmap` 的文件映射句柄、网络层收到的 `bytes::Bytes`、还是跨语言传来的 `FFI_ArrowArray`——都可以直接塞进 `Arc<dyn Allocation>`，通过 `unsafe fn Buffer::from_custom_allocation(ptr, len, owner)` 零拷贝包装成原生 `Buffer`（调用方需保证指针在 `owner` 存活期间有效且内容不可变）。
 
 一旦完成包装，这个 `Buffer` 就可以被任意切片、跨线程发送、参与向量化计算；直到最后一个切片在某个线程被销毁、`Arc<Bytes>` 计数归零、`Bytes::drop` 释放 `Arc<dyn Allocation>`，外部语言的释放回调才会被精准触发。
 
@@ -529,7 +533,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 裸字节 `Buffer` 在上层算子中容易用错，因此 `arrow-buffer` 在它之上包了三层“零运行时开销”的强类型安全外壳（全部只有 `Buffer` 加少量元数据，无额外堆分配）：
 
-- **`ScalarBuffer<T: ArrowNativeType>`**：在构造时一次性验证底层 `Buffer` 的起始地址满足 `T` 的对齐要求且字节长度是 `size_of::<T>()` 的整数倍。此后可以零成本 `Deref` 为 `&[T]` 切片。
+- **`ScalarBuffer<T: ArrowNativeType>`**：在构造时一次性验证底层 `Buffer` 的起始地址满足 `T` 的对齐要求且字节长度是 `size_of::<T>()` 的整数倍。此后可以零成本 `Deref`（Rust 自动解引用）为 `&[T]` 切片。
 - **`OffsetBuffer<O: ArrowNativeTypeOffset>`**：专用于变长字符串和列表，在构造时一次性验证长度至少为 1、首元素非负且严格单调非递减（`offsets[i] <= offsets[i+1]`），彻底消灭热路径上的越界和负长度检查。
 - **`NullBuffer`**：内部包含一个位级对齐的 `BooleanBuffer`（自带位偏移 `bit_offset` 与逻辑长度 `len`）和一个预先缓存的 `null_count: usize`。构造时借助 CPU 的 `popcnt` 指令一次性算出 `1` 比特总数，使 `null_count()` 恒为 O(1)。更重要的是，`NullBuffer::union(lhs, rhs)` 用极简的三路分支完成空值合并：两边都有空值时直接对底层位图执行按位与（`&`），只有一边有空值时直接 O(1) 克隆，两边都无空值时直接返回 `None` 零分配！
 
@@ -562,7 +566,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 
 ## 5. 核心数组内存布局全解剖
 
-下面我们逐一拆解分析引擎中最常用的六种 Arrow 数组在物理内存里的真实字节排布（此外规范还包含 `FixedSizeBinary`、`FixedSizeList`、`Map`、`Union`、`RunEndEncoded`、`ListView` 以及 `Decimal32`/`Decimal64` 等专用布局，均遵循同样的平坦缓冲与偏移思想）。
+下面我们逐一拆解分析引擎中最常用的六种 Arrow 数组在物理内存里的真实字节排布（此外规范还包含 `FixedSizeBinary`、`FixedSizeList`、`Map`、`Union`、`RunEndEncoded`（游程结束位置编码，将连续重复值存为“值 + 结束下标”）、`ListView` 以及 `Decimal32`/`Decimal64` 等专用布局，均遵循同样的平坦缓冲与偏移思想）。
 
 ### 5.1 定长数值数组与布尔数组：`PrimitiveArray<T>` 与 `BooleanArray`
 
@@ -571,7 +575,7 @@ Bytes (底层不可变物理块，引用计数归零时执行 Drop)
 假设一列 `Int32` 数据为 `[10, NULL, 30, 40]`，它在内存里仅由两块平坦缓冲区构成：
 
 ```text
-NullBuffer (空值位图，小端位序 LSB-first，1=有效, 0=NULL):
+NullBuffer (空值位图，最低有效位优先 LSB-first，1=有效, 0=NULL):
   bit:    0   1   2   3   4   5   6   7
   val:  [ 1 | 0 | 1 | 1 | 0 | 0 | 0 | 0 ]   --> 1 字节 (0x0D)
 
@@ -639,7 +643,7 @@ value_data Buffer (所有 UTF-8 字节首尾紧挨，共 7 字节):
 
 在 `arrow-array` 中，`GenericByteViewArray` 直接持有 `views: ScalarBuffer<u128>` 和 `buffers: Arc<[Buffer]>`。对照上面两个布局图，我们可以立刻推演出它带来的 **四重降维打击**：
 
-1. **短字符串零跳转**：在许多业务场景的经验分布中，大量字符串（国家码、状态码、SKU、短用户名、货币符号）都在 12 字节以内。读取和比较完全在连续的 `views` 数组内完成，一个缓存行（64 字节）正好装 4 个完整字符串，彻底消灭二次访存！
+1. **短字符串零跳转**：在许多业务场景的经验分布中，大量字符串（国家码、状态码、SKU 商品编号、短用户名、货币符号）都在 12 字节以内。读取和比较完全在连续的 `views` 数组内完成，一个缓存行（64 字节）正好装 4 个完整字符串，彻底消灭二次访存！
 2. **长字符串 4 字节前缀快速拒绝**：
    - **等值比较（`=` / `!=`）**：直接把小端 `u128` 的低 8 字节（`length` + 前 4 字节 `prefix`）装入寄存器一条指令比对，常见数据集中绝大多数不等比较在此瞬间被拒绝，根本不碰外部 `buffers`；
    - **大小排序（`<` / `>`）**：将内联的 4 字节 `prefix` 按大端字节序比较字典序，前缀不同时同样直接分出胜负，无需跳转外部缓冲（注意：若全列都是相同前缀如 `"https://..."`，则前缀剪枝退化，仍需访问外部缓冲）。
@@ -669,7 +673,7 @@ values (StringArray 字典): [ "US", "EU", "AP" ]         -> 仅几十字节
 
 Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意深度的嵌套结构：
 
-- **`StructArray`（结构体列）**：采用经典的 **SoA（Structure of Arrays）** 布局。把结构体每个字段拆成独立的等长子数组存放在 `fields: Vec<ArrayRef>` 中，外加一个结构体级别的 `nulls: Option<NullBuffer>`。这样查询 `user.age` 时，只扫描 `age` 那一个子数组，完全不碰同结构体的 `user.bio` 长文本。
+- **`StructArray`（结构体列）**：采用经典的 **SoA（Structure of Arrays，数组结构体布局，将同一对象的各字段分别存放在独立连续数组中）**。把结构体每个字段拆成独立的等长子数组存放在 `fields: Vec<ArrayRef>` 中，外加一个结构体级别的 `nulls: Option<NullBuffer>`。这样查询 `user.age` 时，只扫描 `age` 那一个子数组，完全不碰同结构体的 `user.bio` 长文本。
 - **`GenericListArray<OffsetSize>`（变长列表列）**：结构与 `GenericByteArray` 如出一辙，只是把底层的纯字节流 `value_data: Buffer` 换成了任意类型的子数组 `values: ArrayRef`，配合 `value_offsets: OffsetBuffer<OffsetSize>`，就能表达 `List<Int64>` 乃至 `List<Struct<List<Utf8>>>` 任意层级的嵌套。
 - **`RecordBatch`（记录批次）**：把多列等长的 `columns: Vec<Arc<dyn Array>>`、描述表结构的 `schema: SchemaRef`，以及单独记录的 `row_count: usize`（用于正确表达 `SELECT COUNT(*)` 这种“0 列但有 N 行”的边界情况）组合在一起，就构成了整个 Arrow 生态的标准数据流转单元。
 
@@ -711,7 +715,7 @@ Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意�
 
 这套对齐缓冲与强类型数组体系带来了立竿见影的工程收益：
 - **极低的内存管理税**：100 万行数据只对应屈指可数的几块连续大内存，分配器几乎零碎片，彻底告别 GC 停顿。
-- **天然适配多线程与异步流水线**：不可变 `Buffer` + `Arc<Bytes>` 让任何切片都可以零拷贝 `Send` 给其他线程或 Tokio 任务并发处理。
+- **天然适配多线程与异步流水线**：不可变 `Buffer` + `Arc<Bytes>` 让任何切片都可以零拷贝 `Send` 给其他线程或 Tokio（Rust 主流异步运行时）任务并发处理。
 
 同时必须清醒认识它的 **适用边界与隐性陷阱**：
 - **切忌逐行动态追加**：因为数据必须紧凑连续，无法向已冻结的 Arrow 数组中间插入元素。构建阶段必须先使用 `arrow-array::builder` 中的可变构建器（如 `PrimitiveBuilder`、`StringViewBuilder`）在 `MutableBuffer` 里攒够一整批，再调用 `finish()` 零拷贝冻结为不可变数组。
@@ -736,7 +740,7 @@ Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意�
 
 第 1 章我们把数据按列整齐、对齐地排进了内存。但这只是上半场。下半场的灵魂问题是：**同样是对 1000 万行数据做过滤、加法、聚合和排序，为什么 `arrow-rs` 的计算内核能比朴素手写循环快 10 倍甚至 50 倍？**
 
-答案并不神秘，也没有黑魔法。现代超标量 CPU 是一台极度挑食的性能怪兽——它有三大核心引擎：**SIMD 向量单元**、**深度指令流水线（分支预测）** 和 **多级高速缓存**。写一个“逻辑正确”的算子只需 10 分钟，但写一个能让这三大引擎同时跑满的算子，必须围绕四条铁律做极致设计：
+答案并不神秘，也没有黑魔法。现代超标量 CPU（单周期可并行发射多条指令的处理器）是一台极度挑食的性能怪兽——它有三大核心引擎：**SIMD 向量单元**、**深度指令流水线（分支预测）** 和 **多级高速缓存**。写一个“逻辑正确”的算子只需 10 分钟，但写一个能让这三大引擎同时跑满的算子，必须围绕四条铁律做极致设计：
 
 1. **消灭热循环里的条件分支**（特别是空值检查和短路逻辑）；
 2. **用干净的连续切片“讨好”LLVM 自动向量化**，而不是盲目手写脆弱的平台汇编；
@@ -756,7 +760,7 @@ Arrow 不仅支持平面标量，还用同样的列式思想递归表达任意�
 常规的 CPU 算术指令叫做 **标量指令（SISD，Single Instruction, Single Data）**：一条 `ADD` 指令把两个 32 位整数相加，算出 1 个结果。
 
 而过去二十年里，几乎所有主流服务器与桌面 CPU 都配备了宽大的 **向量寄存器（Vector Register）**，支持 **SIMD（Single Instruction, Multiple Data，单指令多数据）**：
-- **ARM NEON / x86 SSE**：128 位宽，一条指令同时处理 **4 个 `i32`/`f32`** 或 **2 个 `i64`/`f64`**；
+- **ARM NEON / x86 SSE（Streaming SIMD Extensions，x86 128 位向量指令集）**：128 位宽，一条指令同时处理 **4 个 `i32`/`f32`** 或 **2 个 `i64`/`f64`**；
 - **x86 AVX2**：256 位宽，一条指令同时处理 **8 个 `i32`/`f32`** 或 **4 个 `i64`/`f64`**；
 - **x86 AVX-512**：512 位宽，一条指令同时处理 **16 个 `i32`/`f32`** 或 **8 个 `i64`/`f64`**。
 
@@ -771,6 +775,8 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
   YMM2: [ c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] ]
 ```
 
+> **图注**：`YMM0`、`YMM2` 是 x86 AVX2 架构下的 256 位宽向量寄存器名称。
+
 算一笔简单的吞吐账：在一颗 3 GHz 的现代 CPU 核心上，配合双发射 AVX2 向量单元，理论峰值每秒可执行超过 **480 亿次** `i32` 加法（对应约 192 GB/s 的数据吞吐）——这已经远远超过了单核能分到的内存带宽（约 20~40 GB/s）！换句话说，**一旦成功触发 SIMD，简单算术和过滤算子就会从“CPU 算不过来（Compute-Bound）”彻底变成“内存喂不过来（Memory-Bandwidth-Bound）”**，达到了物理硬件的理论天花板。
 
 ### 1.2 分支预测失败（Branch Misprediction）：流水线的急刹车
@@ -784,7 +790,7 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
 
 算一笔账：对 1000 万行数据做循环，如果每行有 50% 概率分支预测失败，光“急刹车重来”就会白白烧掉 `5,000,000 × 18 周期 = 90,000,000 周期`（在 3 GHz CPU 上整整浪费 **30 毫秒**），而同样 1000 万个 `i32`（两列读 + 一列写共 120 MB 内存流量，按单核 20 到 40 GB/s 计）用无分支 SIMD 做加法本身只需要约 **3 到 6 毫秒**！
 
-### 1.3 火山模型 vs 向量化执行 vs JIT 代码生成
+### 1.3 火山模型 vs 向量化执行 vs JIT（即时编译）代码生成
 
 在数据库历史上，查询执行引擎演化出了三条代表性路线：
 
@@ -808,7 +814,7 @@ SIMD 向量加法 (AVX2 256-bit，仅 1 条指令完成 8 次 i32 加法！):
 
 ## 2. 秘诀一：无分支算术与空值分离（`arrow-arith`）
 
-假设要计算两列可空整数相加 `a + b`。按照 SQL 三值逻辑，只要 `a[i]` 为 NULL 或 `b[i]` 为 NULL，结果 `c[i]` 就必须是 NULL。
+假设要计算两列可空整数相加 `a + b`。按照 SQL 三值逻辑（Three-Valued Logic，含 True / False / NULL 三种真值），只要 `a[i]` 为 NULL 或 `b[i]` 为 NULL，结果 `c[i]` 就必须是 NULL。
 
 ### 反面教材：把空值判断塞进算术循环
 
@@ -844,7 +850,7 @@ for i in 0..len {
 
 拆解这两个阶段：
 - **阶段 1（空值传播）**：调用 `NullBuffer::union(a.logical_nulls().as_ref(), b.logical_nulls().as_ref())`。如果两边都没空值，直接返回 `None`（零开销）；如果只有一边有空值，直接 O(1) 克隆其 `NullBuffer`；如果两边都有空值，对两个底层位图做按位与（`&`），一条 64 位整数指令一次合并 64 行的空值状态，100 万行只需 ~15,625 次按位与（耗时仅几十微秒）。
-- **阶段 2（无分支纯数值计算）**：直接对底层连续切片 `a.values()` 和 `b.values()` 做 `.iter().zip().map(|(l, r)| op(*l, *r)).collect()`。因为输入是连续对齐的定长切片、迭代器满足 `TrustedLen`（一次性精确分配输出 `Vec` 容量，无扩容重分配）、且循环体内部 **没有任何 `if` 分支**，LLVM 后端会自动将其向量化为 AVX2 / AVX-512 / NEON 指令！
+- **阶段 2（无分支纯数值计算）**：直接对底层连续切片 `a.values()` 和 `b.values()` 做 `.iter().zip().map(|(l, r)| op(*l, *r)).collect()`。因为输入是连续对齐的定长切片、迭代器满足 `TrustedLen`（Rust 迭代器契约，承诺精确长度以便一次性分配输出 `Vec` 容量、无扩容重分配）、且循环体内部 **没有任何 `if` 分支**，LLVM 后端会自动将其向量化为 AVX2 / AVX-512 / NEON 指令！
 
 对于 NULL 槽位里算出来的“垃圾值”，由于结果位图对应比特已经被按位与成了 `0`，下游所有算子都会将其视作 NULL 忽略。**多算几个无害的垃圾值，换来消灭 100 万次分支预测和 8×~16× 的 SIMD 并行吞吐，这笔买卖划算到极致！**
 
@@ -855,7 +861,7 @@ for i in 0..len {
 2. **链式表达式的零分配复用（`binary_mut`）**：
    对于 `(a + b) * c - d` 这类链式算术表达式，如果每一步都新分配一块结果内存，带宽会被中间缓冲区吃掉一半。`arrow-arith` 的 `binary_mut` 会检查左操作数 `a` 底层 `Buffer` 的 `Arc` 引用计数是否为 `1`（独占所有权且为 `Deallocation::Standard`）：若满足，直接原地覆写结果零分配；若底层缓冲仍被共享，则直接返回 `Err(a)` 把原数组完整退回给调用方，由调用方决定是否回退到新分配路径。
 3. **向量化聚合（`sum` / `min` / `max`）的浮点陷阱**：
-   对整数列求和（`sum`）可直接连续累加触发 SIMD；但 IEEE 754 **浮点数加法不满足结合律**（`(a + b) + c` 与 `a + (b + c)` 存在舍入差异），LLVM 默认不敢把单个浮点累加器自动向量化。为此 `arrow-arith::aggregate` 采用 **多路独立累加器（如 64 槽固定小数组块累加）** 或显式分块归约，把数据依赖链拆成多条并行流水线，同时兼顾空值位图分块掩码清零，让浮点求和也能跑满 SIMD！
+   对整数列求和（`sum`）可直接连续累加触发 SIMD；但 IEEE 754（计算机浮点数国际通用标准）**浮点数加法不满足结合律**（`(a + b) + c` 与 `a + (b + c)` 存在舍入差异），LLVM 默认不敢把单个浮点累加器自动向量化。为此 `arrow-arith::aggregate` 采用 **多路独立累加器（如 64 槽固定小数组块累加）** 或显式分块归约，把数据依赖链拆成多条并行流水线，同时兼顾空值位图分块掩码清零，让浮点求和也能跑满 SIMD！
 
 ---
 
@@ -866,8 +872,8 @@ for i in 0..len {
 > **极其关键的生产编译提示**：默认 `cargo build --release` 在 `x86_64` 平台上为了兼容二十年前的老 CPU，只启用 **SSE2（128 位）**，且 `arrow-rs` 默认不做运行时动态指令集分发！要想在生产服务器真正释放 **AVX2（256 位）或 AVX-512（512 位）** 的 2× 到 4× 额外加速，编译时务必显式传入 `RUSTFLAGS="-C target-cpu=native"`（或指定目标集群的最低基线如 `-C target-cpu=x86-64-v3`）。
 
 为什么 `arrow-rs` 坚持自动向量化而非手写汇编？
-1. **跨架构可移植性**：今天云原生集群既有 Intel/AMD 的 x86_64（AVX2 / AVX-512），也有 AWS Graviton / Apple Silicon 的 ARM64（NEON / SVE），还有 WebAssembly（wasm32）。手写汇编意味着每个算子都要维护 3 到 4 套极易出错的 `#[cfg(target_arch)]` 分支；
-2. **Rust + LLVM 的强别名保证**：C/C++ 里指针可能互相重叠（Aliasing），编译器经常不敢自动向量化；而 Rust 的借用规则在编译期向 LLVM 保证了 `&[T]` 与 `&mut [T]` 绝对不重叠（`noalias`），只要循环满足“连续切片 + 无分支 + 定长步长”，LLVM 自动生成的 SIMD 机器码往往和专家手写汇编不相上下。
+1. **跨架构可移植性**：今天云原生集群既有 Intel/AMD 的 x86_64（AVX2 / AVX-512），也有 AWS Graviton / Apple Silicon 的 ARM64（NEON / SVE，其中 SVE 是 ARM 新一代可变宽向量指令集），还有 WebAssembly（wasm32）。手写汇编意味着每个算子都要维护 3 到 4 套极易出错的 `#[cfg(target_arch)]` 分支；
+2. **Rust + LLVM 的强别名保证**：C/C++ 里指针可能互相重叠（Aliasing），编译器经常不敢自动向量化；而 Rust 的借用规则在编译期向 LLVM 保证了 `&[T]` 与 `&mut [T]` 绝对不重叠（即 `noalias` 优化属性），只要循环满足“连续切片 + 无分支 + 定长步长”，LLVM 自动生成的 SIMD 机器码往往和专家手写汇编不相上下。
 
 回顾第 1 章我们看到的 `Buffer` 存裸指针 `ptr` 而非 `offset`，以及本章后面的“按位与 `&` 代替短路 `&&`”，全都是为了扫除阻碍 LLVM 自动向量化的绊脚石。
 
@@ -924,13 +930,13 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
    `indices.values().iter().fold(true, |ok, &i| ok & (i >= 0) & (i < len))`
    用无分支按位与 `&` 一口气用 SIMD 扫完整个数组！正常情况下 99.99% 的输入都合法，整段检查跑得飞快；只有最终结果为 `false` 时，才进入慢路径排查究竟是 NULL 槽位里的脏索引还是真的越界。
 2. **编译期常量泛型消除边界检查（`const VALIDATE_INDICES: bool`）**：
-   核心函数 `take_native<T, I, const VALIDATE_INDICES: bool>` 故意标记了 `#[inline(never)]`（防止过度内联撑爆 CPU 指令缓存 L1i），并在 `VALIDATE_INDICES == false` 分支使用 `values.get_unchecked(index)`。由于 `VALIDATE_INDICES` 是编译期常量，编译器会为 `VALIDATE_INDICES = false` 生成完全无边界检查的极紧凑机器码——当调用方已经做过统一边界校验（如 `take_arrays_unchecked`）时，热循环里彻底消灭越界检查分支。
+   核心函数 `take_native<T, I, const VALIDATE_INDICES: bool>` 故意标记了 `#[inline(never)]`（防止过度内联撑爆 CPU 一级指令缓存 L1i），并在 `VALIDATE_INDICES == false` 分支使用 `values.get_unchecked(index)`。由于 `VALIDATE_INDICES` 是编译期常量，编译器会为 `VALIDATE_INDICES = false` 生成完全无边界检查的极紧凑机器码——当调用方已经做过统一边界校验（如 `take_arrays_unchecked`）时，热循环里彻底消灭越界检查分支。
 
 ### 4.3 `arrow-select::interleave`：多路归并的利器
 
 `take` 只能从 **单个数组** 中按行号重排；而在分布式排序的 **K 路归并（SortPreservingMerge）** 或 **多批次 Hash Join 探查输出** 中，我们需要同时从 `N` 个 `RecordBatch` 中交错拼出一个新批次——输入下标是一组二元组 `indices: &[(batch_idx, row_idx)]`（例如 `[(0, 5), (2, 1), (0, 6), (1, 9)]`）。
 
-如果热循环里每次都通过 `&dyn Array` 做动态分发（vtable 查找）去读第 `batch_idx` 个数组，性能会大幅下降。`arrow-select/src/interleave.rs` 的优化非常干净：**在进入循环前，一次性把所有 `N` 个输入数组向下转型（downcast）为具体切片，并预先抽取出 `Vec<Option<(&[u8], usize)>>` 空值位图切片表**。热循环中只剩下 O(1) 的数组查表和单次位读取，彻底消灭虚函数调用。
+如果热循环里每次都通过 `&dyn Array` 做动态分发（vtable 虚函数表查找）去读第 `batch_idx` 个数组，性能会大幅下降。`arrow-select/src/interleave.rs` 的优化非常干净：**在进入循环前，一次性把所有 `N` 个输入数组向下转型（downcast）为具体切片，并预先抽取出 `Vec<Option<(&[u8], usize)>>` 空值位图切片表**。热循环中只剩下 O(1) 的数组查表和单次位读取，彻底消灭虚函数调用。
 
 ---
 
@@ -959,7 +965,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
 
 原因很简单：快速排序或归并排序在每次比较第 `i` 行和第 `j` 行时，CPU 必须先跳到 `city` 列的第 `i`/`j` 处，再跳到 `age` 列的第 `i`/`j` 处，再跳到 `score` 列的第 `i`/`j` 处——**单次比较触发多达 6 次随机缓存行缺失！**
 
-为此，`arrow-rs` 专门打造了 **`arrow-row` crate（`RowConverter`）**，做了一个充满工程智慧的“反向妥协”：**临时把参与排序的那几列，编码成一种“按无符号字节字典序直接可比（memcmp-equivalent）”的紧凑行格式！**
+为此，`arrow-rs` 专门打造了 **`arrow-row` crate（`RowConverter`）**，做了一个充满工程智慧的“反向妥协”：**临时把参与排序的那几列，编码成一种“可直接按无符号字节序做 `memcmp`（连续内存逐字节比较）的紧凑行格式”！**
 
 它是如何做到让任意类型（负数、浮点数、降序、NULLS FIRST/LAST、变长字符串）全部都能直接按无符号字节 `memcmp` 比较的？原理极其精妙：
 - **空值前缀字节**：非空值固定前缀 `0x01`，NULL 则按 `SortOptions.nulls_first` 编为 `0x00`（`NULLS FIRST`）或 `0xFF`（`NULLS LAST`），且该空值哨兵不受 `DESC` 反转影响；
@@ -992,7 +998,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
    - 计算 `amount > 100.0`：在 8192 个连续 `f64`（正好 64 KB，稳稳装进 L2 缓存）上无分支执行 SIMD 比较，每条 AVX2 指令产出 4 个比较结果，用位打包指令写入仅 **1 KB**（`8192 ÷ 8` 字节）的 `BooleanBuffer` `m1`；若 `amount` 有 `NullBuffer`，直接复制引用。
    - 计算 `status = 200`：同理在 `Int32Array`（32 KB）上用 AVX2 一次比较 8 个 `i32`，产出 1 KB 的 `m2`。
 2. **布尔掩码合并（`arrow-arith::boolean::and_kleene`）**：
-   - 使用 SQL 三值逻辑（Kleene 逻辑：`false AND NULL = false`，`true AND NULL = NULL`，区别于普通 `and` 只要有一边 NULL 就得 NULL），对 `m1` 和 `m2` 的底层 1 KB 位图按 64 位整数块做位运算（仅需百余次 `u64` 指令，耗时在百纳秒级），得到最终 `BooleanArray` 掩码 `pred`。
+   - 使用 SQL 标准三值逻辑（Kleene 3VL 克莱尼三值逻辑：`false AND NULL = false`，`true AND NULL = NULL`，区别于普通 `and` 只要有一边 NULL 就得 NULL），对 `m1` 和 `m2` 的底层 1 KB 位图按 64 位整数块做位运算（仅需百余次 `u64` 指令，耗时在百纳秒级），得到最终 `BooleanArray` 掩码 `pred`。
 3. **空值归一化与策略选择（`arrow-select::filter`）**：
    - 调用 `prep_null_mask_filter(&pred)` 将 NULL 转为 `false`；
    - `popcnt` 统计出命中 800 行（保留率 `800 ÷ 8192 ≈ 9.8% ≤ 80%`）；
@@ -1033,7 +1039,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
 在数据工程界，Apache Arrow 和 Apache Parquet 是一对最容易被初学者混淆的双胞胎：它们都是 Apache 顶级项目，都是列式格式，名字还总是一起出现。
 
 其实两者的分工界限清清楚楚：
-- **Apache Parquet 是“存盘用”的列式文件格式**：它的头号敌人是昂贵的磁盘空间和对象存储（S3 / GCS / OSS）网络 I/O 带宽，因此不惜使用字典、游程、差分、位打包和 Zstd/Snappy 压缩，把 10 GB 数据压成 1 GB；
+- **Apache Parquet 是“存盘用”的列式文件格式**：它的头号敌人是昂贵的磁盘空间和对象存储（S3 / GCS / 阿里云 OSS）网络 I/O 带宽，因此不惜使用字典、游程、差分、位打包和 Zstd / Snappy（Google 开源的极速无损压缩算法）压缩，把 10 GB 数据压成 1 GB；
 - **Apache Arrow 是“算账用”的内存列式格式**：它的头号敌人是解析开销与 CPU 缓存未命中，因此保持等宽对齐展开，追求 O(1) 寻址和零解析 SIMD 计算。
 
 真正决定现代湖仓一体（Apache Iceberg / Delta Lake / Hudi）与云原生数仓查询速度的，不仅是 Arrow 算得有多快，更是 **“从 S3 上的 Parquet 字节流 → 内存里的 Arrow `RecordBatch`” 这座桥梁搭得有多顺滑**。
@@ -1067,7 +1073,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
 
 1. **行式文件的全表读放大**：在 Parquet 普及前，CSV/JSON/Avro 按行存放。一张 200 列的宽表，哪怕你只查 `SUM(amount)` 这 1 列，也必须把 200 列全部从 S3 下载回来逐行解析再丢弃 199 列，99% 的网络带宽和 CPU 白白浪费。
 2. **“磁盘 → 临时对象 → 内存列”的双重解码搬运**：早期 Parquet 读取器把磁盘页先解码成中间的 Java/C++ 行对象（Record），在行对象上做完 `WHERE` 过滤，再重新转成计算引擎的列式数组。这产生了海量临时对象分配和内存拷贝。
-3. **对象存储的小请求 RTT 灾难**：S3 / GCS / OSS 的单次 HTTP GET 延迟高达 30 到 100 毫秒。如果读取器按页逐个发同步 HTTP 请求，扫一个有 500 个页的文件，光网络往返等待（RTT）就要耗掉 15 到 50 秒，千兆/万兆带宽完全闲置。
+3. **对象存储的小请求 RTT（Round-Trip Time，网络往返延迟）灾难**：S3 / GCS / OSS 的单次 HTTP GET 延迟高达 30 到 100 毫秒。如果读取器按页逐个发同步 HTTP 请求，扫一个有 500 个页的文件，光网络往返等待（RTT）就要耗掉 15 到 50 秒，千兆/万兆带宽完全闲置。
 
 `arrow-rs` 的 `parquet` crate 正是针对这三大痛点，从头构建了一套 **列裁剪 + 四级下推 + 延迟物化 + 编码直通 Arrow + Sans-IO 批量异步 Range Read** 的现代架构。
 
@@ -1131,7 +1137,7 @@ selectivity <= 80%  ---> IterationStrategy::IndexIterator (中低选择率)
 ### 4.4 `PLAIN`、字符串差分编码与新一代 `ALP`
 - **`PLAIN`**：最朴素的小端序直存（定长数值直接按宽度排列、变长 `BYTE_ARRAY` 为 `4B 长度 + 字节体`、布尔值按位打包），零编码开销，解码速度最快（定长 `PLAIN` 也是唯一支持 O(1) 页内跳过记录的编码）。
 - **`DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY`**：面向字符串的专用差分编码——前者对字符串长度列做差分打包，后者额外提取相邻有序字符串的公共前缀（Prefix Compression），对排序后的 URL 或文件路径极具压缩力。
-- **`ALP`（Adaptive Lossless floating-Point）**：`arrow-rs 60.2.0` 已引入的新一代无损浮点自适应编码，通过寻找最佳 10 的幂次缩放因子将小数无损转化为整数，再用参考帧偏移（Frame-of-Reference）与位打包存储，无法无损往返的极少数异常值单独存为异常表，在许多浮点指标数据集上兼具高压缩率与极速解码。
+- **`ALP`（Adaptive Lossless floating-Point）**：`arrow-rs 60.2.0` 已引入的新一代无损浮点自适应编码，通过寻找最佳 10 的幂次缩放因子将小数无损转化为整数，再用参考帧偏移（FoR，Frame-of-Reference，所有值减去块内基准值以缩小位宽）与位打包存储，无法无损往返的极少数异常值单独存为异常表，在许多浮点指标数据集上兼具高压缩率与极速解码。
 
 ### 4.5 嵌套与空值的秘密：Dremel Definition / Repetition Levels
 
@@ -1151,7 +1157,7 @@ FROM logs
 WHERE service = 'auth' AND status = 500;
 ```
 
-假设全表只有 0.1%（10 万行）满足条件。结合上层查询引擎（如 DataFusion）与 `parquet` crate 的协作，整套 **四级过滤流水线** 可以把 I/O 和解码压低两个数量级（注意职责分工：**Level 1～2 由调用方/查询引擎利用 `parquet` 暴露的统计、Bloom Filter 和 ColumnIndex API 计算并传入 `with_row_groups()`/`with_row_selection()`；Level 3～4 由 `parquet` 读取器内部自动执行**）：
+假设全表只有 0.1%（10 万行）满足条件。结合上层查询引擎（如 DataFusion）与 `parquet` crate 的协作，整套 **四级过滤流水线** 可以把 I/O 和解码压低两个数量级（注意职责分工：**Level 1～2 由调用方/查询引擎利用 `parquet` 暴露的统计、Bloom Filter（布隆过滤器，极省空间的概率型集合，可秒判某值“一定不存在”）和 ColumnIndex API 计算并传入 `with_row_groups()`/`with_row_selection()`；Level 3～4 由 `parquet` 读取器内部自动执行**）：
 
 ```text
 Level 1: RowGroup 裁剪 (引擎评估 Footer Min/Max + BloomFilter)
@@ -1191,7 +1197,7 @@ Level 4: 最终投影读取 (按最终 RowSelection 解码查询所需的投影�
 
 ## 6. 云原生异步引擎：Sans-IO 架构与 `ParquetRecordBatchStream`
 
-在本地 SSD 上，同步文件读取（`ParquetRecordBatchReader`）已经足够快；但在云原生对象存储（S3 / GCS / OSS）上，网络延迟高达 30~100 ms，必须依靠异步并发与区间合并才能跑满带宽。
+在本地 SSD（固态硬盘）上，同步文件读取（`ParquetRecordBatchReader`）已经足够快；但在云原生对象存储（S3 / GCS / OSS）上，网络延迟高达 30~100 ms，必须依靠异步并发与区间合并才能跑满带宽。
 
 `parquet/src/arrow/async_reader/mod.rs` 为此设计了一套堪称典范的 **Sans-IO（无 I/O 状态机）解耦架构**：
 
@@ -1218,7 +1224,7 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 
 这种 Sans-IO 设计带来了三个压倒性的工程优势：
 1. **将 RTT 压缩到极致**：`ParquetPushDecoder` 能够一次性算出当前 RowGroup 经过 `ProjectionMask`（列裁剪）和 `RowSelection`（页裁剪）后所需的全部精确字节区间 `Vec<Range<u64>>`，再交给 `AsyncFileReader::get_byte_ranges`。配合 `object_store` 的区间合并策略（例如间隔小于 1 MiB 的相邻列块/数据页合并成单次 HTTP GET），能把原本 50 次零碎请求合并成 **2~3 次并发大块拉取**！
-2. **支持 I/O 与 CPU 流水线重叠**：`ParquetRecordBatchStream` 默认在当前轮询任务上串行执行“拉取 → 解码 → 拉取”；但得益于 Sans-IO 架构暴露的 `next_row_group()` 与 `ParquetPushDecoder` 接口，上层引擎可以轻松把产出后的同步 `ParquetRecordBatchReader` 卸载到独立计算线程池（如 Tokio `spawn_blocking` 或 Rayon），同时异步 I/O 线程继续预取下一个 RowGroup，实现 I/O 与 CPU 的完全重叠！
+2. **支持 I/O 与 CPU 流水线重叠**：`ParquetRecordBatchStream` 默认在当前轮询任务上串行执行“拉取 → 解码 → 拉取”；但得益于 Sans-IO 架构暴露的 `next_row_group()` 与 `ParquetPushDecoder` 接口，上层引擎可以轻松把产出后的同步 `ParquetRecordBatchReader` 卸载到独立计算线程池（如 Tokio `spawn_blocking` 或 Rayon——Rust 数据并行线程池库），同时异步 I/O 线程继续预取下一个 RowGroup，实现 I/O 与 CPU 的完全重叠！
 3. **极高的架构复用与可测性**：无 I/O 状态机 `ParquetPushDecoder` 既驱动异步 S3 流 `ParquetRecordBatchStream`，也可直接对接用户自定义的环形缓冲或缓存层，不绑定任何特定异步运行时。
 
 ---
@@ -1247,8 +1253,8 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 | :--- | :--- | :--- |
 | **宽表高过滤率（保留率 <5%）云端分析** | 列裁剪 + 四级下推 + 延迟物化 + 区间合并，实际下载字节常不到原文件 1% 到 5% | 务必开启 Page Index 与 Zstd/Snappy 压缩，配合异步流式读取 |
 | **全表扫描（高保留率 >80%）** | 若过滤放行绝大多数行，逐层 `RowFilter` 延迟物化反而多一轮开销 | 高保留率查询宜直接投影整页顺序解码，跳过 `RowFilter` |
-| **高频小批量实时追加写入** | Parquet 写完 Footer 不可修改；每秒写一个小文件会产生海量小文件与元数据爆炸 | 先用 Arrow 内存缓冲或 WAL 攒批，达到 64 到 128 MB 后再刷成大 Parquet |
-| **高基数 UUID / 随机文本列** | 字典编码在 1 MiB 处触发回退，白白浪费哈希表构建 CPU | 在 `WriterProperties` 中对该列显式关闭字典：`set_column_dictionary_enabled(col, false)` |
+| **高频小批量实时追加写入** | Parquet 写完 Footer 不可修改；每秒写一个小文件会产生海量小文件与元数据爆炸 | 先用 Arrow 内存缓冲或 WAL（Write-Ahead Log，预写式日志）攒批，达到 64 到 128 MB 后再刷成大 Parquet |
+| **高基数 UUID（通用唯一随机标识符）/ 随机文本列** | 字典编码在 1 MiB 处触发回退，白白浪费哈希表构建 CPU | 在 `WriterProperties` 中对该列显式关闭字典：`set_column_dictionary_enabled(col, false)` |
 
 ---
 
@@ -1270,7 +1276,7 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 
 1. **同进程跨语言边界（FFI）**：**Arrow C Data Interface**——只需传递两个几十字节的纯 C 结构体指针，让 Rust、Java（JVM）、Python（PyArrow）、C++（DuckDB / Velox）在同一进程内 **100% 绝对零拷贝** 共享同一块列式内存。这正是 Apache Spark 原生加速引擎 **Comet** 和 **Auron** 跨越 JNI 边界的秘密武器。
 2. **同机跨进程 / 临时落盘边界（IPC）**：**Arrow IPC（Stream & File / Feather V2）**——把内存里对齐的 `Buffer` 原封不动拼起来，前面只加极轻量的 FlatBuffers 头。配合操作系统 `mmap`，打开 100 GB 的 IPC 文件耗时不到 **1 毫秒**。
-3. **跨机器网络边界（RPC）**：**Arrow Flight / Flight SQL**——构建在 gRPC（HTTP/2）之上，却巧妙绕过了 Protobuf 逐字段反序列化，直接流式吞吐原始 IPC 帧，并原生支持 **控制面与数据面分离的多节点并行拉取**，轻松打满万兆乃至百 G 网卡。
+3. **跨机器网络边界（RPC）**：**Arrow Flight / Flight SQL**——构建在 gRPC（底层采用支持多路复用的 HTTP/2 协议）之上，却巧妙绕过了 Protobuf 逐字段反序列化，直接流式吞吐原始 IPC 帧，并原生支持 **控制面与数据面分离的多节点并行拉取**，轻松打满万兆乃至百 G 网卡。
 
 本章将逐层剥开这三大协议的字节帧格式、生命周期闭环与底层源码机制。
 
@@ -1284,12 +1290,12 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 | :--- | :--- | :--- | :--- |
 | **同进程跨语言 (FFI)** | Python 调 Rust 扩展；Spark JVM 经 JNI 调 Comet/Auron | **共享同一虚拟地址空间** | 仅需传递指针与释放契约（零字节拷贝） |
 | **同机跨进程 (IPC)** | 两个独立微服务通过管道/Socket/共享内存/`mmap` 通信 | 独立地址空间（但可共享物理页） | 指针失效，须改用相对偏移量；`mmap` 下零拷贝 |
-| **跨机器网络 (RPC)** | 分布式数仓 Shuffle；BI 客户端远程拉取千万行查询结果 | 完全隔离 | 必须经网卡拷贝字节，但 **反序列化完全可以消灭** |
+| **跨机器网络 (RPC)** | 分布式数仓 Shuffle（跨节点数据重分布）；BI 客户端远程拉取千万行结果 | 完全隔离 | 必须经网卡拷贝字节，但 **反序列化完全可以消灭** |
 
 回顾一下没有 Arrow 时，传统协议在这三道边界上造成的性能灾难：
 
-- **JDBC / ODBC（诞生于 1990 年代的经典行式协议）**：不仅按行逐条序列化，而且天生是 **单 TCP 连接串行拉取**。哪怕后端分布式数仓有 100 台节点并行算出 1000 万行结果，所有数据也必须先汇集到 1 台协调节点，再一行行塞进单条 JDBC 通道，客户端还要在 JVM 里逐行反序列化成几千万个 Java 对象，吞吐常年卡在几十 MB/s。
-- **REST + JSON**：文本编码体积膨胀 3~5 倍，解析浮点数和 UTF-8 转义字符能把多核 CPU 跑满。
+- **JDBC / ODBC（诞生于 1990 年代的经典行式协议）**：不仅按行逐条序列化，而且天生是 **单 TCP（可靠传输层协议）连接串行拉取**。哪怕后端分布式数仓有 100 台节点并行算出 1000 万行结果，所有数据也必须先汇集到 1 台协调节点，再一行行塞进单条 JDBC 通道，客户端还要在 JVM 里逐行反序列化成几千万个 Java 对象，吞吐常年卡在几十 MB/s。
+- **REST（基于 HTTP 的常规 Web API 风格）+ JSON**：文本编码体积膨胀 3~5 倍，解析浮点数和 UTF-8 转义字符能把多核 CPU 跑满。
 - **gRPC + Protobuf**：对传递几 KB 的业务微服务结构体非常优秀，但如果用来传 100 万行表格，Protobuf 必须把每一行每个字段编成 `Varint + Field Tag` 字节流，接收端再逐字段解码并堆分配，序列化税依然高达 60%~75%。
 - **传统 JNI / PySpark Pickle**：早期 PySpark 调用 Python UDF，JVM 要把行数据序列化成 Pickle 字节流经本地 Socket 发给 Python 进程；Spark 社区早期尝试用 C++/Rust 加速时，若走常规 JNI 逐行构造 Java 对象，JNI 转换开销直接吃掉一半以上的原生加速收益！
 
@@ -1299,11 +1305,11 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 
 当两个语言运行时（例如 JVM 与 Rust，或 Python 与 C++）运行在 **同一个操作系统进程** 里时，它们看到的本来就是同一片虚拟内存。既然能直接看到彼此的字节，为什么还要序列化、甚至为什么还要拷贝？
 
-Arrow C Data Interface 提出了一套极其克制的 ABI 规范：**不依赖任何动态链接库、不需要引入任何跨语言运行时、只需双方在内存布局上认同两个纯 C 结构体——`ArrowSchema` 与 `ArrowArray`。**
+Arrow C Data Interface 提出了一套极其克制的 ABI（应用程序二进制接口，约定跨语言结构体布局与调用规范）：**不依赖任何动态链接库、不需要引入任何跨语言运行时、只需双方在内存布局上认同两个纯 C 结构体——`ArrowSchema` 与 `ArrowArray`。**
 
 ### 2.1 `FFI_ArrowSchema` 与 `FFI_ArrowArray` 的真实内存布局
 
-在 `arrow-schema/src/ffi.rs` 和 `arrow-data/src/ffi.rs` 中，这两个结构体均标注了 `#[repr(C)]`，保证每个字段的字节偏移与 C 语言规范逐字节一致：
+在 `arrow-schema/src/ffi.rs` 和 `arrow-data/src/ffi.rs` 中，这两个结构体均标注了 `#[repr(C)]`（强制按 C 语言规则排列字段、禁止 Rust 编译器重排），保证每个字段的字节偏移与 C 语言规范逐字节一致：
 
 - **`FFI_ArrowSchema`**（64 位机上 **72 字节**，9 个指针/整数字段）：用极简的 C 字符串格式码（Format String）递归描述列类型，例如：
   - `"l"` → `Int64`、`"g"` → `Float64`、`"b"` → `Boolean`
@@ -1327,11 +1333,11 @@ FFI_ArrowArray (#[repr(C)], 64 位机总计 80 字节):
 +--------------------------------------------------------------------+
 ```
 
-注意几个关键规范细节：对于绝大多数常规类型，**`buffers` 指针数组的第 0 号槽位保留给有效性位图（Validity Bitmap）**（无空值则为 `NULL` 指针），第 1 号槽位起是数据/偏移缓冲；但例外包括 `Null` 与 `RunEndEncoded`（0 块缓冲）、`Union`（无有效性位图），而 `Utf8View`/`BinaryView` 在 C Data Interface 中还会在末尾额外附带一块记录所有变长外部缓冲长度的 `i64` 长度数组。另外 `FFI_ArrowArray` 本身并不直接携带每块缓冲的字节长度，导入方会根据逻辑类型、`length`、`offset` 以及偏移缓冲末值自动推算。若需要跨语言传输流式多批次，Arrow 还定义了配套的 **C Stream Interface（`FFI_ArrowArrayStream`）**，这也是 Python 生态 **Arrow PyCapsule 协议**（`__arrow_c_array__` / `__arrow_c_stream__`）的底层基石。
+注意几个关键规范细节：对于绝大多数常规类型，**`buffers` 指针数组的第 0 号槽位保留给有效性位图（Validity Bitmap）**（无空值则为 `NULL` 指针），第 1 号槽位起是数据/偏移缓冲；但例外包括 `Null` 与 `RunEndEncoded`（0 块缓冲）、`Union`（无有效性位图），而 `Utf8View`/`BinaryView` 在 C Data Interface 中还会在末尾额外附带一块记录所有变长外部缓冲长度的 `i64` 长度数组。另外 `FFI_ArrowArray` 本身并不直接携带每块缓冲的字节长度，导入方会根据逻辑类型、`length`、`offset` 以及偏移缓冲末值自动推算。若需要跨语言传输流式多批次，Arrow 还定义了配套的 **C Stream Interface（`FFI_ArrowArrayStream`）**，这也是 Python 生态 **Arrow PyCapsule 协议**（利用 Python 原生 `PyCapsule` 指针封装对象实现的 `__arrow_c_array__` / `__arrow_c_stream__` 零拷贝交换协议）的底层基石。
 
 ### 2.2 端到端生命周期闭环：Spark Comet / Auron (incubating) 跨 JNI 实战
 
-跨语言零拷贝最怕的不是传过去，而是 **“传过去之后内存什么时候释放、由谁释放”**。Rust 用 `std::alloc`，Java 堆外用 Netty `ArrowBuf`，Python/C++ 用 `jemalloc`——如果消费方错误地用自己的 `free` 去释放生产方的内存，进程会瞬间段错误崩溃！
+跨语言零拷贝最怕的不是传过去，而是 **“传过去之后内存什么时候释放、由谁释放”**。Rust 用 `std::alloc`，Java 堆外用 Netty（Java 高性能网络与堆外内存框架）`ArrowBuf`，Python/C++ 用 `jemalloc`（高并发内存分配器）——如果消费方错误地用自己的 `free` 去释放生产方的内存，进程会瞬间段错误崩溃！
 
 C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了跨语言释放难题。我们以 **Apache Spark Comet / Auron (incubating)**（JVM 与 Rust 双向互传 `RecordBatch`）为例，追踪完整生命周期：
 
@@ -1362,7 +1368,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 
 ## 3. 第二层（同机跨进程 / 文件）：Arrow IPC 格式深度剖析
 
-当数据需要离开当前进程——发给本机另一个微服务进程（管道 / Unix Socket / 共享内存），或者作为临时 Shuffle / AI 数据集落盘到 NVMe SSD 时，虚拟内存地址失效了，C Data Interface 不再适用。
+当数据需要离开当前进程——发给本机另一个微服务进程（管道 / Unix Socket 本机套接字 / 共享内存），或者作为临时 Shuffle / AI 数据集落盘到 NVMe（高速 PCIe 协议）SSD 时，虚拟内存地址失效了，C Data Interface 不再适用。
 
 **Arrow IPC（`arrow-ipc` crate）** 用最朴素的方式接棒：**把内存里那几块 64 字节对齐的 `Buffer` 原封不动地首尾拼成一块 Raw Body 写出去，前面只加一个极轻量的 FlatBuffers 元数据头，记录每块缓冲在 Body 中的 `(offset, length)`。**
 
@@ -1394,7 +1400,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 `arrow-ipc` 提供两种互补的封装形态：
 
 1. **流式格式（`StreamWriter` / `StreamReader`）**：
-   - 先发 1 条 `Schema` 消息，接着按顺序源源不断发送 `DictionaryBatch`（可选）和 `RecordBatch` 消息，最后以 `0xFFFFFFFF + 0x00000000`（8 字节 EOF 标记）收尾；
+   - 先发 1 条 `Schema` 消息，接着按顺序源源不断发送 `DictionaryBatch`（可选）和 `RecordBatch` 消息，最后以 `0xFFFFFFFF + 0x00000000`（8 字节 EOF 即 End of File 流结束标记）收尾；
    - 适合管道（stdin/stdout）、Unix Socket、网络流和无限数据流，缺点是不支持随机跳转。
 2. **文件格式（`FileWriter` / `FileReader`，即 Feather V2 / `.arrow` 文件）**：
    - 文件头写 6 字节魔数 `"ARROW1"` + 2 字节填充（共 8 字节）；
@@ -1441,7 +1447,7 @@ C Data Interface 用 **`(private_data, release)` 回调契约** 完美解决了�
 
 协调节点根本不需要中转海量结果数据，只需返回轻量的 **`FlightInfo`**（包含结果 `Schema`、总行数/字节数估算以及多个 `FlightEndpoint` 列表，每个 Endpoint 带有一个不透明取货凭证 **`Ticket`**）。客户端拿到 `FlightInfo` 后，可以瞬间开启 16 条甚至 64 条并发 `DoGet(Ticket)` 流直连所有数据节点，轻松打满万兆乃至百 G 网卡！
 
-除了 `GetFlightInfo` + `DoGet` 拉数之外，`FlightService` 还提供 `DoPut`（批量上传写入）、`DoExchange`（双向流式交换）、`DoAction`（自定义管理动作）、`GetSchema`、`PollFlightInfo`（长查询轮询）与 `Handshake`（鉴权握手，底层原生支持 gRPC TLS 与 HTTP/2 窗口背压）。在此之上，**Arrow Flight SQL** 则将 SQL 查询执行、预处理语句（Prepared Statement）和目录元数据（表/列列表）标准化为一组固定 Flight 指令，成为取代 JDBC/ODBC 的新一代数据库驱动标准。
+除了 `GetFlightInfo` + `DoGet` 拉数之外，`FlightService` 还提供 `DoPut`（批量上传写入）、`DoExchange`（双向流式交换）、`DoAction`（自定义管理动作）、`GetSchema`、`PollFlightInfo`（长查询轮询）与 `Handshake`（鉴权握手，底层原生支持 gRPC TLS 传输层加密与 HTTP/2 窗口背压）。在此之上，**Arrow Flight SQL** 则将 SQL 查询执行、预处理语句（Prepared Statement）和目录元数据（表/列列表）标准化为一组固定 Flight 指令，成为取代 JDBC/ODBC 的新一代数据库驱动标准。
 
 ### 4.2 为什么 Flight 跑在 gRPC 之上却免除了逐字段反序列化？
 
@@ -1460,7 +1466,7 @@ message FlightData {
 
 Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，而是把 Protobuf 降级成了一个极薄的信封，**直接把原始 Arrow IPC 的 `data_header` 和 `data_body` 作为两个连续的 `bytes` 字段塞了进去**！
 
-在 `arrow-flight`（基于 `tonic` + `prost`）中，需要客观理解它的拷贝边界与分片优化：
+在 `arrow-flight`（基于 Rust 的 `tonic` 异步 gRPC 框架与 `prost` Protobuf 编解码库）中，需要客观理解它的拷贝边界与分片优化：
 1. **免除逐字段反序列化（但仍有若干次内存拷贝）**：发送端 IPC 编码器会把多列缓冲拼入连续字节流再经 `tonic` 写出；接收端 `tonic` 从 HTTP/2 帧重组出 `prost::bytes::Bytes`，而 `bytes::Bytes → arrow_buffer::Buffer` 这一跳是零拷贝的（若 `data_body` 起始地址未满足目标对齐要求，IPC 解码器会做一次快速 `memcpy` 重对齐）。虽然存在少量线性 `memcpy`，但彻底消灭了 CPU 最昂贵的逐字段 Varint 解码与海量小对象堆分配！
 2. **自动拆分大 `RecordBatch` 适配 gRPC 帧上限**：gRPC 默认单条消息上限通常为 **4 MiB**，直接发送一个 32 MiB 的 `RecordBatch` 会立刻触发 `Status::out_of_range` 报错。`arrow-flight` 的高层流式编码器 `FlightDataEncoderBuilder` 内置了 **`GRPC_TARGET_MAX_FLIGHT_SIZE_BYTES = 2,097,152`（2 MiB 软上限）** 的默认分片目标，会自动把超大 `RecordBatch` 按行零拷贝切分成多条安全的 `FlightData` 帧保序发送（注意接收端 `FlightRecordBatchStream` 看到的是拆分后的子批次）。
 
@@ -1475,7 +1481,7 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 | **JDBC / ODBC** | 跨网络 | 极高（逐行拆包 + 堆分配） | 单流串行 | 10～80 MB/s | 传统 OLTP 业务查询 |
 | **gRPC + Protobuf** | 跨网络 | 较高（逐字段 Varint 解码） | 需自行分片 | 200～500 MB/s | 微服务常规小包 RPC |
 | **Arrow Flight / Flight SQL** | 跨网络 | **无逐字段反序列化**（直传 IPC 帧） | **原生多端点并行流** | **数 GB/s ～ 跑满网卡** | 分布式 Shuffle、BI/数仓导出 |
-| **Arrow IPC (`mmap`)** | 同机跨进程 / 文件 | **零**（按需缺页切片） | 多进程并发只读 | **内存带宽级（数十 GB/s）** | 本地 Spill、Feather、AI 数据集 |
+| **Arrow IPC (`mmap`)** | 同机跨进程 / 文件 | **零**（按需缺页切片） | 多进程并发只读 | **内存带宽级（数十 GB/s）** | 本地 Spill（内存溢写）、Feather、AI 数据集 |
 | **C Data Interface** | 同进程跨语言 | **绝对为零**（仅传 80B/72B 结构体） | 同进程直接零拷贝交接 | **微秒以内元数据交接** | Spark Comet/Auron JNI、PyArrow |
 
 ---
@@ -1483,12 +1489,12 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 ## 6. 性能收益与适用边界
 
 这套三层传输体系正在重构整个数据与 AI 基础设施的互联方式：
-- **数仓导出与 BI 加速**：Dremio、InfluxDB 3.0、ClickHouse、Apache Doris、StarRocks 等原生支持 Arrow Flight / Flight SQL（同时 Snowflake、BigQuery Storage Read API、Databricks Cloud Fetch 也通过自有 Arrow 结果协议与 ADBC 返回列式数据），客户端拉取千万行结果集的速度普遍比传统 JDBC 快 **10× 到 50×**。
+- **数仓导出与 BI 加速**：Dremio、InfluxDB 3.0、ClickHouse、Apache Doris、StarRocks 等原生支持 Arrow Flight / Flight SQL（同时 Snowflake、BigQuery Storage Read API、Databricks Cloud Fetch 也通过自有 Arrow 结果协议与 ADBC——Arrow Database Connectivity 列式数据库连接标准——返回列式数据），客户端拉取千万行结果集的速度普遍比传统 JDBC 快 **10× 到 50×**。
 - **跨语言混血架构零损耗**：你可以放心地用 Python 编排 AI 训练、用 Java 跑 Spark 调度、用 Rust 写核心向量化算子，三者通过 C Data Interface 与 Flight 零损耗无缝衔接。
 
 同时也必须牢记以下 **适用边界与工程坑点**：
 1. **不要用 Arrow Flight 替代普通微服务小包 RPC**：如果接口每次只查 1 个用户的昵称和头像，Schema 元数据和 IPC 帧头开销比业务数据本身还大，标准 gRPC + Protobuf 或 JSON 依然是最佳选择。Arrow Flight 只在批量表格传输（数千行到上亿行）时展现威力。
-2. **IPC `mmap` 的生命周期契约**：使用 `mmap` 零拷贝读取 IPC 文件时，在所有进程释放对应 `Buffer` 之前，底层文件既不能被 **截断（truncate，会触发致命 `SIGBUS` 信号崩溃）**，也不能被 **原地覆写（会静默破坏正在读取的数据，违背 Rust `&[u8]` 不可变假设而触发 UB——这也是 `Mmap::map` 为 `unsafe` 的原因）**。生产中应采用“写新文件 + 原子 `rename`”替代原地修改。
+2. **IPC `mmap` 的生命周期契约**：使用 `mmap` 零拷贝读取 IPC 文件时，在所有进程释放对应 `Buffer` 之前，底层文件既不能被 **截断（truncate，会触发致命 `SIGBUS` 信号崩溃）**，也不能被 **原地覆写（会静默破坏正在读取的数据，违背 Rust `&[u8]` 不可变假设而触发 UB 即未定义行为——这也是 `Mmap::map` 为 `unsafe` 的原因）**。生产中应采用“写新文件 + 原子 `rename`”替代原地修改。
 3. **FFI 跨语言导入绝不会自动校验！**：`arrow_array::ffi::from_ffi` 是一个 **`unsafe fn`**，它默认信任外部生产方并跳过全量数据校验（仅对未对齐缓冲做重对齐）。如果外部 C/Java/Python 来源不可信，导入后 **必须显式调用 `ArrayData::validate_full()`**（O(N) 校验偏移与 UTF-8，且仍无法防御外部传入的悬垂指针或错误长度）。
 
 ---
@@ -1514,7 +1520,7 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 
 > Arrow 的底层本质上是 **满屏裸指针、对齐强转、位图偏移和跨语言 C 回调的极致零拷贝操作**（在 Rust 里必然离不开 `unsafe`）；但 `arrow-rs` 又要向成百上千个上层数据库引擎承诺——**只要调用方只使用安全 Rust API（不自行调用 `from_ffi`、`from_custom_allocation`、`build_unchecked` 等明确标为 `unsafe fn` 的底层入口），就力保不发生内存越界、悬垂指针、数据竞争或未定义行为（UB）**。
 
-（诚实地说，大型 Rust 底层库同样需要持续审计：`arrow` 早期版本也曾发布过少量 RUSTSEC 内存安全公告，正是这些实战教训催生了后文介绍的 `force_validate` 与三级校验体系。）
+（诚实地说，大型 Rust 底层库同样需要持续审计：`arrow` 早期版本也曾发布过少量 RUSTSEC（Rust 安全漏洞公告库）内存安全公告，正是这些实战教训催生了后文介绍的 `force_validate` 与三级校验体系。）
 
 本章将从零门槛内存管理流派对比出发，深度拆解 `arrow-rs` 守住这条安全底线的 **五大核心防御模式**，并客观分析 Rust 生态下 `arrow-rs` 与 `arrow-cpp` / `arrow-java` 的真实权衡。
 
@@ -1531,7 +1537,7 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
    - **痛点**：安全完全依赖程序员的纪律与代码审查。在一个由几十名工程师维护、包含数百个异步任务并发共享零拷贝切片的数据库引擎里，只要有一处释放早了（**悬垂指针 / Use-After-Free**）、释放两次（**Double Free**）、或某处偏移量算错 1 字节，程序就会在生产环境随机踩坏数据或深夜段错误崩溃。
 2. **垃圾回收流派（Java / Go / Python）**：
    - **优势**：开发体验顺畅，堆内对象基本消灭了悬垂指针。
-   - **痛点**：海量小对象导致严重内存膨胀和不可预测的 **STW（Stop-The-World）GC 停顿**，P99 尾延迟剧烈抖动；更尴尬的是，JVM/Go 很难精确控制 64/128 字节对齐的连续内存。因此 Java 大数据引擎（Spark、Presto、Arrow Java）被迫大量使用 `sun.misc.Unsafe` 和 Netty 堆外内存绕开 GC——结果既不如原生代码快，又亲手丢掉了 Java 引以为傲的内存安全保护伞！
+   - **痛点**：海量小对象导致严重内存膨胀和不可预测的 **STW（Stop-The-World，暂停全部业务线程）GC 停顿**，P99（第 99 百分位）尾延迟剧烈抖动；更尴尬的是，JVM/Go 很难精确控制 64/128 字节对齐的连续内存。因此 Java 大数据引擎（Spark、Presto、Arrow Java）被迫大量使用 `sun.misc.Unsafe` 和 Netty 堆外内存绕开 GC——结果既不如原生代码快，又亲手丢掉了 Java 引以为傲的内存安全保护伞！
 3. **编译期所有权流派（Rust）**：
    - **核心机制**：在 **编译期** 强制执行三条铁律——每块内存有且只有一个所有者、借出去的引用绝不能活得比所有者长、同一时刻要么有多个只读共享引用，要么只有一个可变独占引用（天然消灭数据竞争）。
    - **权衡**：前期学习曲线和编译期心智门槛更高，但换来的是 **零 GC 停顿 + 媲美 C/C++ 的运行速度 + 编译期内存安全保证**。
@@ -1542,9 +1548,9 @@ Flight 根本没有用 Protobuf 去定义“行”和“列”的嵌套消息，
 
 Apache Arrow 最初的官方参考实现是 C++ 版的 `arrow-cpp`（同时也是 Python `pyarrow` 的底层引擎）。`arrow-cpp` 功能极为全面、性能顶尖，但新一代云原生基础设施团队在选型时，很快遇到了三个难以回避的现实痛点：
 
-1. **庞大的构建与依赖地狱**：`arrow-cpp` 依赖复杂的 CMake 构建系统以及大量第三方 C/C++ 库（Thrift、Protobuf、gRPC、OpenSSL、Zstd、Snappy 等）。跨平台交叉编译、静态链接和版本对齐往往耗费工程团队数周精力。
+1. **庞大的构建与依赖地狱**：`arrow-cpp` 依赖复杂的 CMake（C/C++ 跨平台构建系统）以及大量第三方 C/C++ 库（Thrift、Protobuf、gRPC、OpenSSL 加密库、Zstd、Snappy 等）。跨平台交叉编译、静态链接和版本对齐往往耗费工程团队数周精力。
 2. **高并发异步 I/O 下的生命周期心智负担**：云原生引擎大量使用异步运行时并发拉取上百个 S3 Parquet 分片。在 C++ 中，一块零拷贝切片在几十个协程/线程池之间流转，排查内存泄漏、数据竞争和析构顺序问题极其痛苦。
-3. **生态碎片化**：C++ 缺少统一的包管理器与核心异步生态，而 Rust 的 `Cargo` + `Tokio` + `object_store` + `tonic` 让团队可以在几分钟内 `cargo build` 出一个依赖极简的单体二进制文件（配合 `musl` 目标甚至可做到零外部动态库静态交付）！
+3. **生态碎片化**：C++ 缺少统一的包管理器与核心异步生态，而 Rust 的 `Cargo` + `Tokio` + `object_store` + `tonic` 让团队可以在几分钟内 `cargo build` 出一个依赖极简的单体二进制文件（配合 `musl` 轻量 C 标准库目标甚至可做到零外部动态库静态交付）！
 
 正是在这种工程推力下，`apache/arrow-rs` 迅速成长为现代数据基础设施的共同底座。
 
@@ -1592,7 +1598,7 @@ Apache Arrow 最初的官方参考实现是 C++ 版的 `arrow-cpp`（同时也�
 
 这一设计的精髓在于 **“强类型固化不变量 + 只读不可变 + 区分错误与 Panic”**：
 - **IPC 与 FFI 的边界区分**：`arrow-ipc` 读取器默认逐层执行数据校验（可由调用方通过 `unsafe` 选项显式跳过）；而 C Data Interface 的 `arrow_array::ffi::from_ffi` 本身是 `unsafe fn`，默认信任生产方且无法检测悬垂指针，若来源不可信必须由调用方显式调用 **`ArrayData::validate_full()`**；
-- **服务端务必使用 `try_new` 而非 `new`**：`arrow-rs` 中许多便捷构造器（如 `StringArray::new`）和下标读取器（`value(i)`）在输入非法时会直接 **panic**（在多租户数据库服务端这属于 DoS 攻击面），因此在外部请求与反序列化入口必须坚持使用返回 `Result` 的 **`try_new` / `try_build`**；
+- **服务端务必使用 `try_new` 而非 `new`**：`arrow-rs` 中许多便捷构造器（如 `StringArray::new`）和下标读取器（`value(i)`）在输入非法时会直接 **panic**（在多租户数据库服务端这属于 DoS 拒绝服务攻击面），因此在外部请求与反序列化入口必须坚持使用返回 `Result` 的 **`try_new` / `try_build`**；
 - **多线程零锁共享（`Send + Sync`）**：一旦通过安检并封装为不可变 `ScalarBuffer` / `OffsetBuffer` / `NullBuffer`，`ArrayRef = Arc<dyn Array>` 天然满足 `Send + Sync`，可以在成百上千个 Tokio 任务间无锁共享，且在独占引用计数为 1 时还能通过 `into_mutable()` / `into_builder()` 实现写时拷贝（Copy-on-Write）复用。
 
 ### 防线三：`Arc<dyn Allocation>` 统一外部生命周期
@@ -1617,11 +1623,11 @@ if cfg!(feature = "force_validate") {
 ```
 
 - **生产发布构建**：默认关闭 `force_validate`，`cfg!` 在编译期直接求值为 `false`，这段代码被编译器彻底消除，**零运行期开销**；
-- **CI 流水线、Miri 内存检查与 Fuzz 模糊测试**：开启 `--features force_validate`，所有绕过校验的快捷构造路径都会瞬间现出原形、执行完整断言，把潜在的 UB 扼杀在合并代码之前！
+- **CI（持续集成）流水线、Miri（Rust 官方未定义行为检测解释器）与 Fuzz 模糊测试**：开启 `--features force_validate`，所有绕过校验的快捷构造路径都会瞬间现出原形、执行完整断言，把潜在的 UB 扼杀在合并代码之前！
 
 ### 防线五：Workspace 级 `unsafe_op_in_unsafe_fn` 强约束
 
-在根目录 `Cargo.toml` 中，`arrow-rs` 为所有 workspace crate 统一开启了 `unsafe_op_in_unsafe_fn = "warn"`（Rust 2024 Edition 亦已默认警告，在 CI 中配合 `-D warnings` 转为硬编译错误）。这意味着即便在一个已经标为 `unsafe fn` 的函数内部，也 **不允许随意执行不安全操作**，必须把真正危险的那一两行代码精准框进局部 `unsafe { ... }` 块中；再配合团队严格的代码审查纪律（要求为每个 `unsafe` 块写明 `// SAFETY:` 论证注释，类似 `clippy::undocumented_unsafe_blocks` 的约束），将庞大的 `unsafe` 审计面压缩到了极致。
+在根目录 `Cargo.toml` 中，`arrow-rs` 为所有 workspace crate 统一开启了 `unsafe_op_in_unsafe_fn = "warn"`（Rust 2024 Edition 亦已默认警告，在 CI 中配合 `-D warnings` 转为硬编译错误）。这意味着即便在一个已经标为 `unsafe fn` 的函数内部，也 **不允许随意执行不安全操作**，必须把真正危险的那一两行代码精准框进局部 `unsafe { ... }` 块中；再配合团队严格的代码审查纪律（要求为每个 `unsafe` 块写明 `// SAFETY:` 论证注释，类似 Rust 静态检查工具 `clippy` 的 `undocumented_unsafe_blocks` 约束），将庞大的 `unsafe` 审计面压缩到了极致。
 
 ---
 
@@ -1662,10 +1668,10 @@ if cfg!(feature = "force_validate") {
 | 对比维度 | `arrow-cpp` (C++) | `arrow-java` (JVM) | `arrow-rs` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **核心计算性能** | 极高（官方参考实现） | 中高（受限于 JVM 堆外封装） | **极高（与 C++ 同第一梯队）** |
-| **内存安全保障** | 依赖开发者纪律与 ASan/UBSan | 堆内安全，堆外仍大量依赖 `Unsafe` | **编译期所有权 + 入口安检 + `force_validate`** |
+| **内存安全保障** | 依赖开发者纪律与 ASan/UBSan（内存/未定义行为检测工具） | 堆内安全，堆外仍大量依赖 `Unsafe` | **编译期所有权 + 入口安检 + `force_validate`** |
 | **尾延迟稳定性** | 极稳（无 GC） | 存在 GC 停顿与堆外泄漏排查难 | **极稳（无 GC + 异步高并发平滑）** |
 | **构建与分发体验** | CMake 与第三方 C++ 依赖链沉重 | Maven/Gradle 顺畅但需带 JVM | **Cargo 一键编译，极易静态交付** |
-| **功能覆盖广度** | 最广（含 Acero、Substrait、PyArrow） | 围绕 JVM 大数据生态 | 聚焦核心列存 + 工业级 Parquet + Flight |
+| **功能覆盖广度** | 最广（含 Acero 执行引擎、Substrait 通用计划标准、PyArrow） | 围绕 JVM 大数据生态 | 聚焦核心列存 + 工业级 Parquet + Flight |
 | **代表性上层引擎** | PyArrow、DuckDB(互操作)、Velox(Arrow 互操作) | Spark(部分)、Dremio | **DataFusion、Comet、Auron (incubating)、InfluxDB 3、GreptimeDB、OpenObserve** |
 
 ---
@@ -1698,7 +1704,7 @@ if cfg!(feature = "force_validate") {
 
 读完前五章，你已经彻底掌握了 `arrow-rs` 从 64/128 字节内存对齐、SIMD 无分支计算到 Parquet 延迟物化与零拷贝传输的全部内部原理。但在真正的生产环境里，**“懂原理”和“不踩坑”之间往往还隔着几场深夜 OOM 告警和性能回退排查**。
 
-为什么默认参数写出来的 Parquet 文件体积膨胀了 4 倍？为什么过滤掉 99.9% 的数据后进程 RSS 内存纹丝不动？为什么循环里不断拼接 `RecordBatch` 会让 CPU 耗时呈平方级爆炸？一个 `RecordBatch` 到底应该设 1024 行、8192 行还是 65536 行？
+为什么默认参数写出来的 Parquet 文件体积膨胀了 4 倍？为什么过滤掉 99.9% 的数据后进程 RSS（Resident Set Size，实际常驻物理内存）纹丝不动？为什么循环里不断拼接 `RecordBatch` 会让 CPU 耗时呈平方级爆炸？一个 `RecordBatch` 到底应该设 1024 行、8192 行还是 65536 行？
 
 这一章是一份完全面向实战的生产调优与排障手册：我们先给出可落地的 **内存与批次容量估算公式**，再整理出 **核心配置调优矩阵**（所有默认值均逐一核对自 `arrow-rs 60.2.0` 源码），随后深入剖析 **六大高频生产故障与性能反模式**，最后以 **十道架构与面试级深度 FAQ** 收官，帮助你把底层原理彻底转化为一线工程决策力。
 
@@ -1745,7 +1751,7 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 
 ### 1.3 字符串编码选型内存对比公式
 
-假设一列有 `N` 行字符串，平均长度 `L` 字节，去重基数（NDV）为 `D`：
+假设一列有 `N` 行字符串，平均长度 `L` 字节，去重基数（NDV，Number of Distinct Values，即不同取值个数）为 `D`：
 
 | 表示方式 | 内存占用近似公式 | 典型适用临界点 |
 | :--- | :--- | :--- |
@@ -1772,7 +1778,7 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 | **`WriterProperties::write_batch_size`** | `1024` 行 | 仅按写批次检查页大小上限，超大单批可能短暂超出页限制 | 通常保持 `1024`；极宽大文本表可调小以精确控页 |
 | **`WriterProperties::dictionary_enabled`** | `true`（页上限 1 MiB） | UUID / 随机 JSON 列浪费哈希表 CPU 后仍回退 `PLAIN` | 对已知高基数唯一列显式关闭：`set_column_dictionary_enabled(col, false)` |
 | **`WriterProperties::statistics_enabled`** | `EnabledStatistics::Page`（统计与列索引截断均默认 `Some(64)` B） | 极宽非过滤大文本列写统计增加 Footer 体积 | 保持 `Page` 生成 Page Index；极宽非过滤列可关统计或 `set_offset_index_disabled` |
-| **`WriterProperties::bloom_filter`** | 关闭（开启时 FPP=0.05, NDV=1,048,576） | 高基数点查（`WHERE trace_id = ?`）无法靠 Min/Max 裁剪 | **仅对高频等值点查的高基数列按列开启**，FPP 设 `0.01～0.05` 并按实际基数设 NDV |
+| **`WriterProperties::bloom_filter`** | 关闭（开启时 FPP 误判率=0.05, NDV=1,048,576） | 高基数点查（`WHERE trace_id = ?`）无法靠 Min/Max 裁剪 | **仅对高频等值点查的高基数列按列开启**，FPP 设 `0.01～0.05` 并按实际基数设 NDV |
 | **`ParquetRecordBatchReaderBuilder::batch_size`** | **`1024` 行** | 窄表 OLAP 扫描批次偏小，调度与解码摊销不足 | 窄表调至 **`4096～8192`**；超宽大文本表保持 `1024～2048`；并行读取需按文件或行组拆分并发流 |
 | **`ArrowReaderOptions::page_index_policy`** | 默认不加载 Page Index | 写了 Page Index 却没在读端加载，白白失去页级裁剪能力 | 设 **`.with_page_index_policy(PageIndexPolicy::Optional)`**（配合引擎生成 `RowSelection`）；S3 场景同时缓存 Footer 元数据 |
 | **`IpcWriteOptions::alignment`** | `64` 字节 | 改为 `8` 虽省小批次填充，但会让 `Decimal128`/`i128`（Rust 16B 对齐）失配触发拷贝或报错 | 本地 `mmap`/共享内存保持 `64`；仅在无 16B 类型且极小批次时考虑 `8` |
@@ -1788,13 +1794,13 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 
 - **`array.get_buffer_memory_size()`** 与 **`array.get_array_memory_size()`**：**两者都会按底层物理 `Buffer` 的完整容量统计（因此对于共享同一块 `Arc<Bytes>` 的多个切片，两者都会重复计入整块底层缓冲！）**，唯一区别在于 `get_array_memory_size()` 额外加上了 Rust 结构体与元数据容器本身的内存开销。诊断内存滞留的正确姿势，是对比 **逻辑有效数据量**（例如 `batch.num_rows() × 每行平均字节`）与 **`get_buffer_memory_size()`** 的比值——一旦比值悬殊，一眼就能抓出“小切片拽着大内存”的元凶！
 
-另外，在 `arrow-rs` 根目录 `Cargo.toml` 中已内置了专门的 `[profile.profiling]`（继承 `release` 优化同时保留 `debug = true` 和完整符号表），配合 `perf` / `flamegraph` 或 `jemalloc` 的 `prof` 堆剖析，可以精准定位到具体算子与分配栈。
+另外，在 `arrow-rs` 根目录 `Cargo.toml` 中已内置了专门的 `[profile.profiling]`（继承 `release` 优化同时保留 `debug = true` 和完整符号表），配合 Linux 性能采样工具 `perf` / `flamegraph` 或 `jemalloc` 的 `prof` 堆剖析，可以精准定位到具体算子与分配栈。
 
 下面逐一拆解生产中最常见的 **六大性能坑与内存故障**。
 
 ### 坑一：“小切片拽着 100 MB 尸体”——零拷贝切片与 `StringView` 内存滞留
 
-- **故障现象**：流式引擎从 Parquet 读入 8192 行/批的数据，过滤掉 99.5% 的行，只把命中的几十行缓存在内存聚合窗口或 LRU Cache 中。按理说 10 万行结果只占 5 MB，但进程 RSS 内存一路狂飙到 **8 GB 直到 OOM**！
+- **故障现象**：流式引擎从 Parquet 读入 8192 行/批的数据，过滤掉 99.5% 的行，只把命中的几十行缓存在内存聚合窗口或 LRU Cache（最近最少使用淘汰缓存）中。按理说 10 万行结果只占 5 MB，但进程 RSS 内存一路狂飙到 **8 GB 直到 OOM**！
 - **根因剖析**：
   1. `RecordBatch::slice()` 和 `StringViewArray` 的 `filter` / `take` 都是 **零拷贝** 的——新数组通过 `Arc<Bytes>` 或 `Arc<[Buffer]>` 依然死死抓住原始 100 MB 大缓冲不放！
   2. 只要这 100 MB 里还有 **哪怕 1 个 20 字节的长字符串** 存活，整块 100 MB 物理内存就无法释放。
@@ -1831,13 +1837,13 @@ Parquet 的 `RowGroup` 是并发读取与统计裁剪的基本单元，也是写
 ### 坑五：无脑对所有列开 Parquet Bloom Filter
 
 - **故障现象**：听说 Bloom Filter 能加速等值查询，于是给 100 列的宽表全局开启了 `set_bloom_filter_enabled(true)`，结果写入速度骤降、文件体积暴涨 30% 到 50%！
-- **根因剖析**：默认配置下每个 RowGroup 的每列 Bloom Filter 按 `DEFAULT_BLOOM_FILTER_NDV = 1,048,576`、`DEFAULT_BLOOM_FILTER_FPP = 0.05` 计算分块布隆过滤器（SBBF）容量（约需 7.2 Mbit，向上取整到 2 的幂次即 **8 Mbit = 1 MiB**），单列单个 RowGroup 就占用 **1 MiB** 额外空间！100 列全开就是每个 RowGroup 凭空多出 100 MiB 垃圾开销。更何况对于低基数列（本身已有字典页）或范围查询列（如 `amount > 100`），Bloom Filter 根本帮不上忙（Bloom Filter **仅支持等值 `=` / `IN` 判定**）。
+- **根因剖析**：默认配置下每个 RowGroup 的每列 Bloom Filter 按 `DEFAULT_BLOOM_FILTER_NDV = 1,048,576`、`DEFAULT_BLOOM_FILTER_FPP = 0.05` 计算分块布隆过滤器（SBBF，Split Block Bloom Filter，按 CPU 缓存行分块对齐的 Parquet 专用布隆过滤器）容量（约需 7.2 Mbit，向上取整到 2 的幂次即 **8 Mbit = 1 MiB**），单列单个 RowGroup 就占用 **1 MiB** 额外空间！100 列全开就是每个 RowGroup 凭空多出 100 MiB 垃圾开销。更何况对于低基数列（本身已有字典页）或范围查询列（如 `amount > 100`），Bloom Filter 根本帮不上忙（Bloom Filter **仅支持等值 `=` / `IN` 判定**）。
 - **正确做法**：仅针对 **高基数 + 高频等值点查** 的特定列（如 `trace_id`、`order_id`、`user_uuid`）使用 `set_column_bloom_filter_enabled(col_path, true)`，并根据实际行组基数合理设置 `set_column_bloom_filter_ndv`。
 
 ### 坑六：Arrow Flight / Tonic 忘记流控背压导致服务端 OOM
 
-- **故障现象**：服务端通过 `DoGet` 向上游客户端高速推送 1 亿行 Parquet 查询结果，客户端网络较慢或正在写本地盘，几分钟后 **服务端内存爆掉被 OOM Killer 杀掉**！
-- **根因剖析**：直接将异步 Parquet `Stream` 传入 `FlightDataEncoderBuilder` 本身天然具备 HTTP/2 拉取背压；OOM 通常发生在工程师为了“并行预取”而 `tokio::spawn` 了一个后台生产任务，却错误使用了 **无界通道（`mpsc::unbounded_channel`）**——解码速度（GB/s）远超慢客户端的 TCP 消费速度（几十 MB/s），成千上万个 `RecordBatch` 瞬间在通道里堆满内存。
+- **故障现象**：服务端通过 `DoGet` 向上游客户端高速推送 1 亿行 Parquet 查询结果，客户端网络较慢或正在写本地盘，几分钟后 **服务端内存爆掉被 Linux 内核 OOM Killer（内存耗尽强制终止机制）杀掉**！
+- **根因剖析**：直接将异步 Parquet `Stream` 传入 `FlightDataEncoderBuilder` 本身天然具备 HTTP/2 拉取背压；OOM 通常发生在工程师为了“并行预取”而 `tokio::spawn` 了一个后台生产任务，却错误使用了 **无界通道（`mpsc::unbounded_channel`，其中 mpsc 即多生产者单消费者通道）**——解码速度（GB/s）远超慢客户端的 TCP 消费速度（几十 MB/s），成千上万个 `RecordBatch` 瞬间在通道里堆满内存。
 - **正确做法**：无需额外并发时直接直连流；若确实需要 `spawn` 独立生产任务，务必使用 **有界通道（`tokio::sync::mpsc::channel(capacity)`，例如容量 4 到 16 个批次）** 串联 Parquet 读取流与 `FlightDataEncoderBuilder`！当客户端消费变慢时，HTTP/2 流控窗口收紧 → `tonic` 停止 `poll_next` → 有界通道写满挂起 → 上游 Parquet 解码与 S3 预取自动暂停，服务端内存稳如磐石。
 
 ---

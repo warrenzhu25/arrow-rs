@@ -8,7 +8,7 @@
 
 > Arrow 的底层本质上是 **满屏裸指针、对齐强转、位图偏移和跨语言 C 回调的极致零拷贝操作**（在 Rust 里必然离不开 `unsafe`）；但 `arrow-rs` 又要向成百上千个上层数据库引擎承诺——**只要调用方只使用安全 Rust API（不自行调用 `from_ffi`、`from_custom_allocation`、`build_unchecked` 等明确标为 `unsafe fn` 的底层入口），就力保不发生内存越界、悬垂指针、数据竞争或未定义行为（UB）**。
 
-（诚实地说，大型 Rust 底层库同样需要持续审计：`arrow` 早期版本也曾发布过少量 RUSTSEC 内存安全公告，正是这些实战教训催生了后文介绍的 `force_validate` 与三级校验体系。）
+（诚实地说，大型 Rust 底层库同样需要持续审计：`arrow` 早期版本也曾发布过少量 RUSTSEC（Rust 安全漏洞公告库）内存安全公告，正是这些实战教训催生了后文介绍的 `force_validate` 与三级校验体系。）
 
 本章将从零门槛内存管理流派对比出发，深度拆解 `arrow-rs` 守住这条安全底线的 **五大核心防御模式**，并客观分析 Rust 生态下 `arrow-rs` 与 `arrow-cpp` / `arrow-java` 的真实权衡。
 
@@ -25,7 +25,7 @@
    - **痛点**：安全完全依赖程序员的纪律与代码审查。在一个由几十名工程师维护、包含数百个异步任务并发共享零拷贝切片的数据库引擎里，只要有一处释放早了（**悬垂指针 / Use-After-Free**）、释放两次（**Double Free**）、或某处偏移量算错 1 字节，程序就会在生产环境随机踩坏数据或深夜段错误崩溃。
 2. **垃圾回收流派（Java / Go / Python）**：
    - **优势**：开发体验顺畅，堆内对象基本消灭了悬垂指针。
-   - **痛点**：海量小对象导致严重内存膨胀和不可预测的 **STW（Stop-The-World）GC 停顿**，P99 尾延迟剧烈抖动；更尴尬的是，JVM/Go 很难精确控制 64/128 字节对齐的连续内存。因此 Java 大数据引擎（Spark、Presto、Arrow Java）被迫大量使用 `sun.misc.Unsafe` 和 Netty 堆外内存绕开 GC——结果既不如原生代码快，又亲手丢掉了 Java 引以为傲的内存安全保护伞！
+   - **痛点**：海量小对象导致严重内存膨胀和不可预测的 **STW（Stop-The-World，暂停全部业务线程）GC 停顿**，P99（第 99 百分位）尾延迟剧烈抖动；更尴尬的是，JVM/Go 很难精确控制 64/128 字节对齐的连续内存。因此 Java 大数据引擎（Spark、Presto、Arrow Java）被迫大量使用 `sun.misc.Unsafe` 和 Netty 堆外内存绕开 GC——结果既不如原生代码快，又亲手丢掉了 Java 引以为傲的内存安全保护伞！
 3. **编译期所有权流派（Rust）**：
    - **核心机制**：在 **编译期** 强制执行三条铁律——每块内存有且只有一个所有者、借出去的引用绝不能活得比所有者长、同一时刻要么有多个只读共享引用，要么只有一个可变独占引用（天然消灭数据竞争）。
    - **权衡**：前期学习曲线和编译期心智门槛更高，但换来的是 **零 GC 停顿 + 媲美 C/C++ 的运行速度 + 编译期内存安全保证**。
@@ -36,9 +36,9 @@
 
 Apache Arrow 最初的官方参考实现是 C++ 版的 `arrow-cpp`（同时也是 Python `pyarrow` 的底层引擎）。`arrow-cpp` 功能极为全面、性能顶尖，但新一代云原生基础设施团队在选型时，很快遇到了三个难以回避的现实痛点：
 
-1. **庞大的构建与依赖地狱**：`arrow-cpp` 依赖复杂的 CMake 构建系统以及大量第三方 C/C++ 库（Thrift、Protobuf、gRPC、OpenSSL、Zstd、Snappy 等）。跨平台交叉编译、静态链接和版本对齐往往耗费工程团队数周精力。
+1. **庞大的构建与依赖地狱**：`arrow-cpp` 依赖复杂的 CMake（C/C++ 跨平台构建系统）以及大量第三方 C/C++ 库（Thrift、Protobuf、gRPC、OpenSSL 加密库、Zstd、Snappy 等）。跨平台交叉编译、静态链接和版本对齐往往耗费工程团队数周精力。
 2. **高并发异步 I/O 下的生命周期心智负担**：云原生引擎大量使用异步运行时并发拉取上百个 S3 Parquet 分片。在 C++ 中，一块零拷贝切片在几十个协程/线程池之间流转，排查内存泄漏、数据竞争和析构顺序问题极其痛苦。
-3. **生态碎片化**：C++ 缺少统一的包管理器与核心异步生态，而 Rust 的 `Cargo` + `Tokio` + `object_store` + `tonic` 让团队可以在几分钟内 `cargo build` 出一个依赖极简的单体二进制文件（配合 `musl` 目标甚至可做到零外部动态库静态交付）！
+3. **生态碎片化**：C++ 缺少统一的包管理器与核心异步生态，而 Rust 的 `Cargo` + `Tokio` + `object_store` + `tonic` 让团队可以在几分钟内 `cargo build` 出一个依赖极简的单体二进制文件（配合 `musl` 轻量 C 标准库目标甚至可做到零外部动态库静态交付）！
 
 正是在这种工程推力下，`apache/arrow-rs` 迅速成长为现代数据基础设施的共同底座。
 
@@ -86,7 +86,7 @@ Apache Arrow 最初的官方参考实现是 C++ 版的 `arrow-cpp`（同时也�
 
 这一设计的精髓在于 **“强类型固化不变量 + 只读不可变 + 区分错误与 Panic”**：
 - **IPC 与 FFI 的边界区分**：`arrow-ipc` 读取器默认逐层执行数据校验（可由调用方通过 `unsafe` 选项显式跳过）；而 C Data Interface 的 `arrow_array::ffi::from_ffi` 本身是 `unsafe fn`，默认信任生产方且无法检测悬垂指针，若来源不可信必须由调用方显式调用 **`ArrayData::validate_full()`**；
-- **服务端务必使用 `try_new` 而非 `new`**：`arrow-rs` 中许多便捷构造器（如 `StringArray::new`）和下标读取器（`value(i)`）在输入非法时会直接 **panic**（在多租户数据库服务端这属于 DoS 攻击面），因此在外部请求与反序列化入口必须坚持使用返回 `Result` 的 **`try_new` / `try_build`**；
+- **服务端务必使用 `try_new` 而非 `new`**：`arrow-rs` 中许多便捷构造器（如 `StringArray::new`）和下标读取器（`value(i)`）在输入非法时会直接 **panic**（在多租户数据库服务端这属于 DoS 拒绝服务攻击面），因此在外部请求与反序列化入口必须坚持使用返回 `Result` 的 **`try_new` / `try_build`**；
 - **多线程零锁共享（`Send + Sync`）**：一旦通过安检并封装为不可变 `ScalarBuffer` / `OffsetBuffer` / `NullBuffer`，`ArrayRef = Arc<dyn Array>` 天然满足 `Send + Sync`，可以在成百上千个 Tokio 任务间无锁共享，且在独占引用计数为 1 时还能通过 `into_mutable()` / `into_builder()` 实现写时拷贝（Copy-on-Write）复用。
 
 ### 防线三：`Arc<dyn Allocation>` 统一外部生命周期
@@ -111,11 +111,11 @@ if cfg!(feature = "force_validate") {
 ```
 
 - **生产发布构建**：默认关闭 `force_validate`，`cfg!` 在编译期直接求值为 `false`，这段代码被编译器彻底消除，**零运行期开销**；
-- **CI 流水线、Miri 内存检查与 Fuzz 模糊测试**：开启 `--features force_validate`，所有绕过校验的快捷构造路径都会瞬间现出原形、执行完整断言，把潜在的 UB 扼杀在合并代码之前！
+- **CI（持续集成）流水线、Miri（Rust 官方未定义行为检测解释器）与 Fuzz 模糊测试**：开启 `--features force_validate`，所有绕过校验的快捷构造路径都会瞬间现出原形、执行完整断言，把潜在的 UB 扼杀在合并代码之前！
 
 ### 防线五：Workspace 级 `unsafe_op_in_unsafe_fn` 强约束
 
-在根目录 `Cargo.toml` 中，`arrow-rs` 为所有 workspace crate 统一开启了 `unsafe_op_in_unsafe_fn = "warn"`（Rust 2024 Edition 亦已默认警告，在 CI 中配合 `-D warnings` 转为硬编译错误）。这意味着即便在一个已经标为 `unsafe fn` 的函数内部，也 **不允许随意执行不安全操作**，必须把真正危险的那一两行代码精准框进局部 `unsafe { ... }` 块中；再配合团队严格的代码审查纪律（要求为每个 `unsafe` 块写明 `// SAFETY:` 论证注释，类似 `clippy::undocumented_unsafe_blocks` 的约束），将庞大的 `unsafe` 审计面压缩到了极致。
+在根目录 `Cargo.toml` 中，`arrow-rs` 为所有 workspace crate 统一开启了 `unsafe_op_in_unsafe_fn = "warn"`（Rust 2024 Edition 亦已默认警告，在 CI 中配合 `-D warnings` 转为硬编译错误）。这意味着即便在一个已经标为 `unsafe fn` 的函数内部，也 **不允许随意执行不安全操作**，必须把真正危险的那一两行代码精准框进局部 `unsafe { ... }` 块中；再配合团队严格的代码审查纪律（要求为每个 `unsafe` 块写明 `// SAFETY:` 论证注释，类似 Rust 静态检查工具 `clippy` 的 `undocumented_unsafe_blocks` 约束），将庞大的 `unsafe` 审计面压缩到了极致。
 
 ---
 
@@ -156,10 +156,10 @@ if cfg!(feature = "force_validate") {
 | 对比维度 | `arrow-cpp` (C++) | `arrow-java` (JVM) | `arrow-rs` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **核心计算性能** | 极高（官方参考实现） | 中高（受限于 JVM 堆外封装） | **极高（与 C++ 同第一梯队）** |
-| **内存安全保障** | 依赖开发者纪律与 ASan/UBSan | 堆内安全，堆外仍大量依赖 `Unsafe` | **编译期所有权 + 入口安检 + `force_validate`** |
+| **内存安全保障** | 依赖开发者纪律与 ASan/UBSan（内存/未定义行为检测工具） | 堆内安全，堆外仍大量依赖 `Unsafe` | **编译期所有权 + 入口安检 + `force_validate`** |
 | **尾延迟稳定性** | 极稳（无 GC） | 存在 GC 停顿与堆外泄漏排查难 | **极稳（无 GC + 异步高并发平滑）** |
 | **构建与分发体验** | CMake 与第三方 C++ 依赖链沉重 | Maven/Gradle 顺畅但需带 JVM | **Cargo 一键编译，极易静态交付** |
-| **功能覆盖广度** | 最广（含 Acero、Substrait、PyArrow） | 围绕 JVM 大数据生态 | 聚焦核心列存 + 工业级 Parquet + Flight |
+| **功能覆盖广度** | 最广（含 Acero 执行引擎、Substrait 通用计划标准、PyArrow） | 围绕 JVM 大数据生态 | 聚焦核心列存 + 工业级 Parquet + Flight |
 | **代表性上层引擎** | PyArrow、DuckDB(互操作)、Velox(Arrow 互操作) | Spark(部分)、Dremio | **DataFusion、Comet、Auron (incubating)、InfluxDB 3、GreptimeDB、OpenObserve** |
 
 ---

@@ -3,7 +3,7 @@
 在数据工程界，Apache Arrow 和 Apache Parquet 是一对最容易被初学者混淆的双胞胎：它们都是 Apache 顶级项目，都是列式格式，名字还总是一起出现。
 
 其实两者的分工界限清清楚楚：
-- **Apache Parquet 是“存盘用”的列式文件格式**：它的头号敌人是昂贵的磁盘空间和对象存储（S3 / GCS / OSS）网络 I/O 带宽，因此不惜使用字典、游程、差分、位打包和 Zstd/Snappy 压缩，把 10 GB 数据压成 1 GB；
+- **Apache Parquet 是“存盘用”的列式文件格式**：它的头号敌人是昂贵的磁盘空间和对象存储（S3 / GCS / 阿里云 OSS）网络 I/O 带宽，因此不惜使用字典、游程、差分、位打包和 Zstd / Snappy（Google 开源的极速无损压缩算法）压缩，把 10 GB 数据压成 1 GB；
 - **Apache Arrow 是“算账用”的内存列式格式**：它的头号敌人是解析开销与 CPU 缓存未命中，因此保持等宽对齐展开，追求 O(1) 寻址和零解析 SIMD 计算。
 
 真正决定现代湖仓一体（Apache Iceberg / Delta Lake / Hudi）与云原生数仓查询速度的，不仅是 Arrow 算得有多快，更是 **“从 S3 上的 Parquet 字节流 → 内存里的 Arrow `RecordBatch`” 这座桥梁搭得有多顺滑**。
@@ -37,7 +37,7 @@
 
 1. **行式文件的全表读放大**：在 Parquet 普及前，CSV/JSON/Avro 按行存放。一张 200 列的宽表，哪怕你只查 `SUM(amount)` 这 1 列，也必须把 200 列全部从 S3 下载回来逐行解析再丢弃 199 列，99% 的网络带宽和 CPU 白白浪费。
 2. **“磁盘 → 临时对象 → 内存列”的双重解码搬运**：早期 Parquet 读取器把磁盘页先解码成中间的 Java/C++ 行对象（Record），在行对象上做完 `WHERE` 过滤，再重新转成计算引擎的列式数组。这产生了海量临时对象分配和内存拷贝。
-3. **对象存储的小请求 RTT 灾难**：S3 / GCS / OSS 的单次 HTTP GET 延迟高达 30 到 100 毫秒。如果读取器按页逐个发同步 HTTP 请求，扫一个有 500 个页的文件，光网络往返等待（RTT）就要耗掉 15 到 50 秒，千兆/万兆带宽完全闲置。
+3. **对象存储的小请求 RTT（Round-Trip Time，网络往返延迟）灾难**：S3 / GCS / OSS 的单次 HTTP GET 延迟高达 30 到 100 毫秒。如果读取器按页逐个发同步 HTTP 请求，扫一个有 500 个页的文件，光网络往返等待（RTT）就要耗掉 15 到 50 秒，千兆/万兆带宽完全闲置。
 
 `arrow-rs` 的 `parquet` crate 正是针对这三大痛点，从头构建了一套 **列裁剪 + 四级下推 + 延迟物化 + 编码直通 Arrow + Sans-IO 批量异步 Range Read** 的现代架构。
 
@@ -101,7 +101,7 @@
 ### 4.4 `PLAIN`、字符串差分编码与新一代 `ALP`
 - **`PLAIN`**：最朴素的小端序直存（定长数值直接按宽度排列、变长 `BYTE_ARRAY` 为 `4B 长度 + 字节体`、布尔值按位打包），零编码开销，解码速度最快（定长 `PLAIN` 也是唯一支持 O(1) 页内跳过记录的编码）。
 - **`DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY`**：面向字符串的专用差分编码——前者对字符串长度列做差分打包，后者额外提取相邻有序字符串的公共前缀（Prefix Compression），对排序后的 URL 或文件路径极具压缩力。
-- **`ALP`（Adaptive Lossless floating-Point）**：`arrow-rs 60.2.0` 已引入的新一代无损浮点自适应编码，通过寻找最佳 10 的幂次缩放因子将小数无损转化为整数，再用参考帧偏移（Frame-of-Reference）与位打包存储，无法无损往返的极少数异常值单独存为异常表，在许多浮点指标数据集上兼具高压缩率与极速解码。
+- **`ALP`（Adaptive Lossless floating-Point）**：`arrow-rs 60.2.0` 已引入的新一代无损浮点自适应编码，通过寻找最佳 10 的幂次缩放因子将小数无损转化为整数，再用参考帧偏移（FoR，Frame-of-Reference，所有值减去块内基准值以缩小位宽）与位打包存储，无法无损往返的极少数异常值单独存为异常表，在许多浮点指标数据集上兼具高压缩率与极速解码。
 
 ### 4.5 嵌套与空值的秘密：Dremel Definition / Repetition Levels
 
@@ -121,7 +121,7 @@ FROM logs
 WHERE service = 'auth' AND status = 500;
 ```
 
-假设全表只有 0.1%（10 万行）满足条件。结合上层查询引擎（如 DataFusion）与 `parquet` crate 的协作，整套 **四级过滤流水线** 可以把 I/O 和解码压低两个数量级（注意职责分工：**Level 1～2 由调用方/查询引擎利用 `parquet` 暴露的统计、Bloom Filter 和 ColumnIndex API 计算并传入 `with_row_groups()`/`with_row_selection()`；Level 3～4 由 `parquet` 读取器内部自动执行**）：
+假设全表只有 0.1%（10 万行）满足条件。结合上层查询引擎（如 DataFusion）与 `parquet` crate 的协作，整套 **四级过滤流水线** 可以把 I/O 和解码压低两个数量级（注意职责分工：**Level 1～2 由调用方/查询引擎利用 `parquet` 暴露的统计、Bloom Filter（布隆过滤器，极省空间的概率型集合，可秒判某值“一定不存在”）和 ColumnIndex API 计算并传入 `with_row_groups()`/`with_row_selection()`；Level 3～4 由 `parquet` 读取器内部自动执行**）：
 
 ```text
 Level 1: RowGroup 裁剪 (引擎评估 Footer Min/Max + BloomFilter)
@@ -161,7 +161,7 @@ Level 4: 最终投影读取 (按最终 RowSelection 解码查询所需的投影�
 
 ## 6. 云原生异步引擎：Sans-IO 架构与 `ParquetRecordBatchStream`
 
-在本地 SSD 上，同步文件读取（`ParquetRecordBatchReader`）已经足够快；但在云原生对象存储（S3 / GCS / OSS）上，网络延迟高达 30~100 ms，必须依靠异步并发与区间合并才能跑满带宽。
+在本地 SSD（固态硬盘）上，同步文件读取（`ParquetRecordBatchReader`）已经足够快；但在云原生对象存储（S3 / GCS / OSS）上，网络延迟高达 30~100 ms，必须依靠异步并发与区间合并才能跑满带宽。
 
 `parquet/src/arrow/async_reader/mod.rs` 为此设计了一套堪称典范的 **Sans-IO（无 I/O 状态机）解耦架构**：
 
@@ -188,7 +188,7 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 
 这种 Sans-IO 设计带来了三个压倒性的工程优势：
 1. **将 RTT 压缩到极致**：`ParquetPushDecoder` 能够一次性算出当前 RowGroup 经过 `ProjectionMask`（列裁剪）和 `RowSelection`（页裁剪）后所需的全部精确字节区间 `Vec<Range<u64>>`，再交给 `AsyncFileReader::get_byte_ranges`。配合 `object_store` 的区间合并策略（例如间隔小于 1 MiB 的相邻列块/数据页合并成单次 HTTP GET），能把原本 50 次零碎请求合并成 **2~3 次并发大块拉取**！
-2. **支持 I/O 与 CPU 流水线重叠**：`ParquetRecordBatchStream` 默认在当前轮询任务上串行执行“拉取 → 解码 → 拉取”；但得益于 Sans-IO 架构暴露的 `next_row_group()` 与 `ParquetPushDecoder` 接口，上层引擎可以轻松把产出后的同步 `ParquetRecordBatchReader` 卸载到独立计算线程池（如 Tokio `spawn_blocking` 或 Rayon），同时异步 I/O 线程继续预取下一个 RowGroup，实现 I/O 与 CPU 的完全重叠！
+2. **支持 I/O 与 CPU 流水线重叠**：`ParquetRecordBatchStream` 默认在当前轮询任务上串行执行“拉取 → 解码 → 拉取”；但得益于 Sans-IO 架构暴露的 `next_row_group()` 与 `ParquetPushDecoder` 接口，上层引擎可以轻松把产出后的同步 `ParquetRecordBatchReader` 卸载到独立计算线程池（如 Tokio `spawn_blocking` 或 Rayon——Rust 数据并行线程池库），同时异步 I/O 线程继续预取下一个 RowGroup，实现 I/O 与 CPU 的完全重叠！
 3. **极高的架构复用与可测性**：无 I/O 状态机 `ParquetPushDecoder` 既驱动异步 S3 流 `ParquetRecordBatchStream`，也可直接对接用户自定义的环形缓冲或缓存层，不绑定任何特定异步运行时。
 
 ---
@@ -217,8 +217,8 @@ NeedsData(Vec<Range<u64>>)                    Data(reader)
 | :--- | :--- | :--- |
 | **宽表高过滤率（保留率 <5%）云端分析** | 列裁剪 + 四级下推 + 延迟物化 + 区间合并，实际下载字节常不到原文件 1% 到 5% | 务必开启 Page Index 与 Zstd/Snappy 压缩，配合异步流式读取 |
 | **全表扫描（高保留率 >80%）** | 若过滤放行绝大多数行，逐层 `RowFilter` 延迟物化反而多一轮开销 | 高保留率查询宜直接投影整页顺序解码，跳过 `RowFilter` |
-| **高频小批量实时追加写入** | Parquet 写完 Footer 不可修改；每秒写一个小文件会产生海量小文件与元数据爆炸 | 先用 Arrow 内存缓冲或 WAL 攒批，达到 64 到 128 MB 后再刷成大 Parquet |
-| **高基数 UUID / 随机文本列** | 字典编码在 1 MiB 处触发回退，白白浪费哈希表构建 CPU | 在 `WriterProperties` 中对该列显式关闭字典：`set_column_dictionary_enabled(col, false)` |
+| **高频小批量实时追加写入** | Parquet 写完 Footer 不可修改；每秒写一个小文件会产生海量小文件与元数据爆炸 | 先用 Arrow 内存缓冲或 WAL（Write-Ahead Log，预写式日志）攒批，达到 64 到 128 MB 后再刷成大 Parquet |
+| **高基数 UUID（通用唯一随机标识符）/ 随机文本列** | 字典编码在 1 MiB 处触发回退，白白浪费哈希表构建 CPU | 在 `WriterProperties` 中对该列显式关闭字典：`set_column_dictionary_enabled(col, false)` |
 
 ---
 
