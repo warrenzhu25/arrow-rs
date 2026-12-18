@@ -1,46 +1,76 @@
 > **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](arrow-rs-blog-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](arrow-rs-blog-zh-CN.epub) · [进阶：源码导读系列](../study-guide/README.md)
 
-# Apache Arrow-rs 原理与架构设计系列
+# Apache Arrow-rs 原理与架构设计：从列式内存到云原生数据引擎
 
-> 面向通用软件工程师的零门槛原理读本：不假设你熟悉 Rust、CPU SIMD 指令、缓存行（Cache Line）或列式内存格式。
-> 读完本系列后再去看源码，你会一眼看穿每一层抽象背后的硬件直觉与工程取舍。
-
----
-
-## 为什么先看原理，再看源码？
-
-如果你直接打开 `apache/arrow-rs` 仓库，迎面而来的是几十个细粒度 crate、各种 `Buffer` / `ArrayData` / `GenericByteViewArray` / `FFI_ArrowArray` 类型，以及大量带着 `unsafe` 注释的底层内存操作。
-
-但这些复杂代码的背后，其实只围绕着几个非常朴素的计算机体系结构事实：
-
-1. **跨系统传数据太慢了**：大数据与 AI 流水线里，CPU 往往把 70% 到 80% 的时间浪费在把数据从一种内存格式序列化、再反序列化成另一种格式上。
-2. **现代 CPU 极度偏爱连续内存**：64 字节缓存行（Cache Line）和 SIMD 向量指令决定了，按列连续存放数据比按行分散存放快出一个数量级。
-3. **磁盘压缩与内存计算是两个世界**：磁盘上的 Parquet 追求极致压缩率，内存里的 Arrow 追求零解析直接计算，两者之间的高效转换决定了解码吞吐上限。
-4. **零拷贝的代价是生命周期管理**：当你允许多个数组、多个线程甚至多种编程语言（Rust、Python、Java、C++）共享同一块物理内存时，如何做到既不拷贝、又不崩溃，是整个工程设计的核心难题。
-
-本系列用 6 篇通俗易懂的原理文章，把这些问题彻底讲透，并为你衔接好后续的源码深潜指南。
+> 一本面向通用软件工程师的 **独立完整技术读本**（基于 `apache/arrow-rs` `60.2.0` 发布版本，Rust Edition 2024）。
+> 零前置门槛——不假设你熟悉 Rust 所有权、CPU 缓存行、SIMD 向量指令或 Parquet 编码；
+> 不需要翻阅源码，仅通过本书的字节级布局图、数值带宽账、端到端走查与生产调优手册，即可系统吃透 `arrow-rs` 的核心原理、工程权衡与实战排障之道。
 
 ---
 
-## 阅读路线图
+## 为什么写这本独立读本？
 
-| 章节 | 文件 | 核心问题 | 对应源码指南 |
+在现代云原生大数据与 AI 基础设施领域，几乎所有新一代高性能引擎——**Apache DataFusion**、**Apache DataFusion Comet**、**Apache Auron (incubating)**、**InfluxDB 3.0**、**GreptimeDB**、**OpenObserve**、**Lance**——都不约而同地选择了 **`apache/arrow-rs`** 作为共同底座。
+
+但如果你直接打开 `apache/arrow-rs` 仓库，迎面而来的是二十余个细粒度 crate、各种 `Buffer` / `ScalarBuffer` / `ArrayData` / `GenericByteViewArray` / `RowSelection` / `FFI_ArrowArray` 类型，以及大量严谨的 `unsafe` 内存契约。
+
+本书的目标是把这堵高墙彻底拆平：**不依赖阅读源码，从计算机体系结构的第一性原理出发，把每一层抽象背后的硬件直觉、字节布局、真实机制、性能边界与生产调优彻底讲透**：
+
+1. **终结序列化税**：为什么早期大数据跨系统流水线（据 Arrow 社区早期基准报告）常将 70% 到 80% 的 CPU 浪费在格式转换上，以及 Arrow 如何用“内存即协议”统一生态。
+2. **吃透每一块字节**：64B/128B 对齐分配策略、`Arc<Bytes>` 零拷贝切片、1 bit/元素空值位图、以及革命性的 `StringView`（German Strings）与字典编码。
+3. **榨干现代 CPU**：无分支空值传播如何触发 LLVM 自动向量化、`filter` 的四档选择率变速箱、以及 `arrow-row` 反向列转行的排序加速术。
+4. **打通磁盘与对象存储**：Parquet 的 PAX 物理结构、五大列式编码、四级谓词下推与延迟物化（`RowSelection` + `RowFilter`），以及面向 S3 的 Sans-IO 异步架构。
+5. **跨越三道物理边界**：C Data Interface 同进程跨语言零拷贝（Spark Comet / PyArrow）、Arrow IPC `mmap` 秒开百 GB 文件、以及 Arrow Flight 多端点并行 RPC。
+6. **守住安全与生产底线**：Rust 编译期所有权 + `force_validate` 五大内存安全防线，以及完整的容量估算公式、配置调优矩阵、六大排障实录与十大架构级 FAQ。
+
+---
+
+## `arrow-rs` 架构全景图
+
+阅读本书时，可以随时对照这张五层架构全景图，定位每个核心模块在系统中的位置：
+
+```text
++--------------------------------------------------------------------+
+|                  第 4 章：生态门面与跨边界传输层                   |
+|  arrow (聚合门面) | arrow-flight (gRPC 并行流) | C Data Interface  |
++--------------------------------------------------------------------+
+|                第 3 & 4 章：存储格式与进程间交换层                 |
+|  parquet (编码/下推/延迟物化/Sans-IO) | arrow-ipc (FlatBuffers)    |
++--------------------------------------------------------------------+
+|                   第 2 章：SIMD 向量化计算内核层                   |
+|  arrow-arith (算术) | arrow-select (filter/take) | arrow-cmp       |
+|  arrow-ord (排序)   | arrow-row (字节序紧凑行)   | arrow-cast      |
++--------------------------------------------------------------------+
+|                   第 1 章：强类型列式数组与批次层                  |
+|  arrow-array (Primitive / StringView / Dictionary / Struct / Batch)|
++--------------------------------------------------------------------+
+|            第 1 & 5 章：对齐内存、安全边界与类型元数据层           |
+|  arrow-buffer (Buffer/NullBuffer) | arrow-data (ArrayData + 校验)  |
+|  arrow-schema (DataType / Field / Schema)                          |
++--------------------------------------------------------------------+
+|            第 6 章：生产调优、容量估算、排障手册与深度 FAQ         |
++--------------------------------------------------------------------+
+```
+
+---
+
+## 全书阅读路线图（7 章正文 + 术语表）
+
+| 章节 | 文件 | 核心主题与解决的问题 | 延伸源码参考 |
 | :--- | :--- | :--- | :--- |
-| 第 0 篇 | [00-why-apache-arrow.md](./00-why-apache-arrow.md) | 为什么需要 Apache Arrow：大数据生态的序列化税与统一内存列式标准 | [源码指南总览](../study-guide/README.md) |
-| 第 1 篇 | [01-columnar-memory-and-zero-copy.md](./01-columnar-memory-and-zero-copy.md) | 列式内存布局与零拷贝：Buffer、Null Bitmap、偏移数组与 StringView 的奥秘 | [第 1 章](../study-guide/01-columnar-memory-and-arrow-buffer.md) · [第 2 章](../study-guide/02-array-hierarchy-stringview-and-dictionary.md) |
-| 第 2 篇 | [02-simd-and-vectorized-compute.md](./02-simd-and-vectorized-compute.md) | SIMD 与向量化计算内核：为什么列式过滤和聚合能跑满 CPU 缓存带宽 | [第 3 章](../study-guide/03-compute-kernels-simd-and-selection.md) |
-| 第 3 篇 | [03-parquet-storage-and-encodings.md](./03-parquet-storage-and-encodings.md) | Parquet 存储与编码艺术：Arrow 内存与 Parquet 磁盘之间如何高效互转 | [第 5 章](../study-guide/05-parquet-reader-writer-and-encoding.md) |
-| 第 4 篇 | [04-ipc-and-arrow-flight.md](./04-ipc-and-arrow-flight.md) | Arrow IPC 与 Flight RPC：跨进程、跨语言、跨网络如何做到零反序列化传输 | [第 4 章](../study-guide/04-arrow-ipc-flight-and-c-data-interface.md) |
-| 第 5 篇 | [05-rust-ownership-and-ecosystem-tradeoffs.md](./05-rust-ownership-and-ecosystem-tradeoffs.md) | Rust 下的内存安全与生命周期权衡：为什么现代数据引擎都在拥抱 arrow-rs | [第 6 章](../study-guide/06-memory-safety-ffi-and-engineering-lessons.md) |
+| **第 0 章** | [00-why-apache-arrow.md](./00-why-apache-arrow.md) | 为什么需要 Apache Arrow：行存 vs 列存带宽账、序列化税、统一内存标准与 `arrow-rs` 全景 | [源码指南总览](../study-guide/README.md) |
+| **第 1 章** | [01-columnar-memory-and-zero-copy.md](./01-columnar-memory-and-zero-copy.md) | 列式内存布局与零拷贝：128B/64B 对齐、`Buffer`/`Arc<Bytes>`、空值位图、`StringView`、字典与 `RecordBatch` | [第 1 章](../study-guide/01-columnar-memory-and-arrow-buffer.md) · [第 2 章](../study-guide/02-array-hierarchy-stringview-and-dictionary.md) |
+| **第 2 章** | [02-simd-and-vectorized-compute.md](./02-simd-and-vectorized-compute.md) | SIMD 与向量化计算内核：无分支空值传播、LLVM 自动向量化、`filter`/`take`/`interleave`、Top-K 与 `arrow-row` | [第 3 章](../study-guide/03-compute-kernels-simd-and-selection.md) |
+| **第 3 章** | [03-parquet-storage-and-encodings.md](./03-parquet-storage-and-encodings.md) | Parquet 存储与编码艺术：PAX 物理结构、五大编码、Dremel 级别、四级下推与延迟物化、Sans-IO 异步读取与写入内存控制 | [第 5 章](../study-guide/05-parquet-reader-writer-and-encoding.md) |
+| **第 4 章** | [04-ipc-and-arrow-flight.md](./04-ipc-and-arrow-flight.md) | 跨边界零反序列化传输：C Data Interface（Spark Comet/PyArrow）、Arrow IPC (`mmap`/FlatBuffers) 与 Arrow Flight 并行 RPC | [第 4 章](../study-guide/04-arrow-ipc-flight-and-c-data-interface.md) |
+| **第 5 章** | [05-rust-ownership-and-ecosystem-tradeoffs.md](./05-rust-ownership-and-ecosystem-tradeoffs.md) | Rust 下的内存安全边界与架构权衡：Sealed Trait、三级校验、`Arc<dyn Allocation>`、`force_validate` 与三大生态横评 | [第 6 章](../study-guide/06-memory-safety-ffi-and-engineering-lessons.md) |
+| **第 6 章** | [06-production-tuning-pitfalls-and-faq.md](./06-production-tuning-pitfalls-and-faq.md) | 生产调优、排障手册与深度 FAQ：容量 sizing 公式、核心配置调优矩阵、六大生产踩坑排障实录与十大架构/面试级 FAQ | `parquet` / `arrow-flight` 配置源码 |
+| **附录** | [glossary.md](./glossary.md) | 核心术语表：按五大技术域分类的 40+ 高频 Arrow/Parquet/SIMD/Rust 术语，附通俗解释、数值直觉与章节指引 | [源码术语表](../study-guide/glossary.md) |
 
 ---
 
-## 每篇的阅读结构
+## 阅读建议
 
-为了降低理解门槛，每一篇都遵循统一的五段式结构：
-
-1. **前置背景知识** (零门槛)：用日常直觉和简单图示讲清硬件或系统基础概念。
-2. **现有方案的痛点与竞品对比**：回到历史现场，看看没有 Arrow 之前工程师在忍受什么。
-3. **核心设计原理与架构权衡**：用内存布局图与对比表格，拆解关键数据结构与设计取舍。
-4. **性能收益与适用边界**：客观说明 Arrow 在哪类场景大杀四方，在哪类场景反而不合适。
-5. **下一步看源码**：直接指路到对应的 `../study-guide/` 源码导读章节。
+- **首次系统学习**：建议按 **第 0 章 → 第 6 章** 顺序通读，每一章都遵循“零门槛硬件/系统前置知识 → 历史痛点与竞品对比 → 字节级机制与架构权衡 → 端到端走查 → 适用边界”的递进结构，前后呼应。
+- **一线排障与调优**：如果你正在线上排查 OOM、Parquet 体积膨胀、Flight 背压或 `StringView` 内存滞留，可直接翻至 **第 6 章** 查阅配置调优矩阵与排障实录。
+- **面试与架构评审**：建议重点精读每章的对比表格、端到端走查，以及 **第 6 章的十大深度 FAQ** 与 **附录术语表**。
